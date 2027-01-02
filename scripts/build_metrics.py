@@ -7,6 +7,7 @@ import argparse
 import json
 import subprocess
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -65,6 +66,26 @@ def _write_payload(path: Path, payload: dict[str, object]) -> None:
     path.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
 
 
+def _run_package_pack(
+    item: tuple[str, list[str]],
+) -> tuple[str, subprocess.CompletedProcess[str], str | None]:
+    name, command = item
+    try:
+        result = subprocess.run(
+            command,
+            cwd=ROOT,
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=120,
+        )
+    except subprocess.TimeoutExpired:
+        return name, subprocess.CompletedProcess(command, 124, "", ""), "npm_pack_timeout"
+    except OSError:
+        return name, subprocess.CompletedProcess(command, 127, "", ""), "npm_pack_unavailable"
+    return name, result, None
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--output", type=Path, required=True)
@@ -74,23 +95,10 @@ def main() -> int:
     exit_code = 0
     return_code = 0
     error_code: str | None = None
-    for name, command in PACKAGE_COMMANDS.items():
-        package_error: str | None = None
-        try:
-            result = subprocess.run(
-                command,
-                cwd=ROOT,
-                capture_output=True,
-                text=True,
-                check=False,
-                timeout=120,
-            )
-        except subprocess.TimeoutExpired:
-            result = subprocess.CompletedProcess(command, 124, "", "")
-            package_error = "npm_pack_timeout"
-        except OSError:
-            result = subprocess.CompletedProcess(command, 127, "", "")
-            package_error = "npm_pack_unavailable"
+    items = list(PACKAGE_COMMANDS.items())
+    with ThreadPoolExecutor(max_workers=len(items)) as executor:
+        raw_results = list(executor.map(_run_package_pack, items))
+    for (name, command), (_, result, package_error) in zip(items, raw_results, strict=True):
         package_payload: dict[str, object] = {
             "command": " ".join(command),
             "exit_code": result.returncode,

@@ -10,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -101,37 +102,58 @@ def main() -> int:
     environment["PYTHONPATH"] = (
         f"{source_path}{os.pathsep}{existing_pythonpath}" if existing_pythonpath else source_path
     )
+
+    def execute_run(
+        run_number: int, temporary: str
+    ) -> tuple[dict[str, object], dict[str, str], str | None]:
+        report = Path(temporary) / f"run-{run_number}.json"
+        started = time.monotonic()
+        command = [
+            sys.executable,
+            "-B",
+            "-m",
+            *TEST_COMMAND,
+            f"--json-report-file={report}",
+        ]
+        error_code: str | None = None
+        try:
+            result = subprocess.run(
+                command,
+                cwd=ROOT,
+                env=environment,
+                check=False,
+                timeout=TEST_TIMEOUT_SECONDS,
+            )
+        except subprocess.TimeoutExpired:
+            result = subprocess.CompletedProcess(command, 124)
+            error_code = "test_timeout"
+        except OSError:
+            result = subprocess.CompletedProcess(command, 127)
+            error_code = "test_runner_unavailable"
+        current, report_error = _read_outcomes(report)
+        if error_code is None:
+            error_code = report_error
+        if result.returncode != 0 and error_code is None:
+            error_code = "test_failed"
+        execution: dict[str, object] = {
+            "duration_seconds": round(time.monotonic() - started, 3),
+            "error_code": error_code,
+            "exit_code": result.returncode,
+            "run": run_number,
+            "tests": len(current),
+        }
+        return execution, current, report_error
+
     with tempfile.TemporaryDirectory() as temporary:
-        for run_number in range(1, args.runs + 1):
-            report = Path(temporary) / f"run-{run_number}.json"
-            started = time.monotonic()
-            command = [
-                sys.executable,
-                "-B",
-                "-m",
-                *TEST_COMMAND,
-                f"--json-report-file={report}",
-            ]
-            error_code: str | None = None
-            try:
-                result = subprocess.run(
-                    command,
-                    cwd=ROOT,
-                    env=environment,
-                    check=False,
-                    timeout=TEST_TIMEOUT_SECONDS,
+        workers = min(args.runs, max(2, os.cpu_count() or 2))
+        with ThreadPoolExecutor(max_workers=workers) as executor:
+            completed = list(
+                executor.map(
+                    lambda run_number: execute_run(run_number, temporary),
+                    range(1, args.runs + 1),
                 )
-            except subprocess.TimeoutExpired:
-                result = subprocess.CompletedProcess(command, 124)
-                error_code = "test_timeout"
-            except OSError:
-                result = subprocess.CompletedProcess(command, 127)
-                error_code = "test_runner_unavailable"
-            current, report_error = _read_outcomes(report)
-            if error_code is None:
-                error_code = report_error
-            if result.returncode != 0 and error_code is None:
-                error_code = "test_failed"
+            )
+        for execution, current, report_error in completed:
             if baseline is None and report_error is None:
                 baseline = current
             elif baseline is not None and report_error is None:
@@ -142,15 +164,7 @@ def main() -> int:
                 )
             elif baseline is not None:
                 unstable.update(baseline)
-            executions.append(
-                {
-                    "duration_seconds": round(time.monotonic() - started, 3),
-                    "error_code": error_code,
-                    "exit_code": result.returncode,
-                    "run": run_number,
-                    "tests": len(current),
-                }
-            )
+            executions.append(execution)
     failed = bool(unstable) or any(
         item["exit_code"] != 0 or item["error_code"] is not None for item in executions
     )

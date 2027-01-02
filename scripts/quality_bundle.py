@@ -9,7 +9,6 @@ import json
 import os
 import re
 import shutil
-import stat
 import subprocess
 import sys
 import uuid
@@ -188,21 +187,208 @@ _parse_artifact_bytes = _quality_storage.parse_artifact_bytes
 _inspect_artifact = _quality_storage.inspect_artifact
 
 
-def _tool_version(command: CommandSpec) -> tuple[str, bool]:
+def _probe_version_argv(version_argv: tuple[str, ...]) -> tuple[str, bool]:
+    return _quality_storage.probe_version_argv(version_argv, cwd=ROOT)
+
+
+def _execute_command(
+    command: CommandSpec,
+    *,
+    work_dir: Path,
+    environment: dict[str, str],
+    timeout_seconds: int,
+    version_entry: tuple[str, bool],
+) -> tuple[dict[str, object], bool, int]:
+    version, version_verified = version_entry
+    command_started = _utc_now()
+    error_code: str | None = None
     try:
-        result = subprocess.run(
-            command.version_argv,
-            cwd=ROOT,
-            capture_output=True,
-            text=True,
-            check=False,
-            timeout=30,
+        invocation = _expanded_argv(command, work_dir)
+    except QualityBundleError as error:
+        invocation = CommandInvocation(command.argv, 0, hashlib.sha256().hexdigest())
+        error_code = str(error)
+        exit_code = 1
+    else:
+        stdout = None
+        if command.stdout_artifact is not None:
+            stdout_path = work_dir / command.stdout_artifact
+            stdout_path.parent.mkdir(parents=True, exist_ok=True)
+            stdout = stdout_path.open("wb")
+        try:
+            try:
+                result = subprocess.run(
+                    invocation.argv,
+                    cwd=ROOT,
+                    env=environment,
+                    stdout=stdout,
+                    check=False,
+                    timeout=timeout_seconds,
+                )
+                exit_code = result.returncode
+            except subprocess.TimeoutExpired:
+                exit_code = 124
+                error_code = "quality_command_timeout"
+            except OSError:
+                exit_code = 127
+                error_code = "quality_command_unavailable"
+        finally:
+            if stdout is not None:
+                stdout.flush()
+                os.fsync(stdout.fileno())
+                stdout.close()
+    command_ended = _utc_now()
+    command_passed = exit_code == 0 and version_verified and error_code is None
+    command_payload: dict[str, object] = {
+        "argv": list(command.argv),
+        "argv_count": len(invocation.argv),
+        "ended_at": command_ended,
+        "exit_code": exit_code,
+        "executed_argv": [
+            argument.replace(str(work_dir), OUTPUT_DIRECTORY) for argument in invocation.argv
+        ],
+        "input_count": invocation.input_count,
+        "input_sha256": invocation.input_sha256,
+        "outcome": "passed" if command_passed else "failed",
+        "started_at": command_started,
+        "tool": command.tool,
+        "tool_version": version,
+    }
+    if error_code is not None:
+        command_payload["error_code"] = error_code
+    return command_payload, command_passed, exit_code
+
+
+def _execute_producer(
+    producer: ProducerSpec,
+    *,
+    pending: Path,
+    version_cache: dict[tuple[str, ...], tuple[str, bool]],
+    command_workers: int,
+) -> tuple[dict[str, object], bool, int]:
+    work_dir = pending / f".{producer.name}-{uuid.uuid4().hex}.work"
+    publish_dir = pending / f".{producer.name}-{uuid.uuid4().hex}.publish"
+    work_dir.mkdir()
+    publish_dir.mkdir()
+    environment = os.environ.copy()
+    environment["QUALITY_OUTPUT_DIR"] = str(work_dir)
+    environment["COVERAGE_FILE"] = str(work_dir / ".coverage")
+    environment["PYTHONPATH"] = os.pathsep.join(
+        filter(None, (str(ROOT / "src"), environment.get("PYTHONPATH")))
+    )
+    producer_started = _utc_now()
+    timeout_seconds = producer.timeout_seconds or COMMAND_TIMEOUT_SECONDS
+    executed = _quality_storage.map_ordered(
+        producer.commands,
+        lambda command: _execute_command(
+            command,
+            work_dir=work_dir,
+            environment=environment,
+            timeout_seconds=timeout_seconds,
+            version_entry=version_cache[command.version_argv],
+        ),
+        max_workers=command_workers,
+    )
+    commands: list[dict[str, object]] = []
+    tool_versions: dict[str, str] = {}
+    producer_passed = True
+    producer_exit_code = 0
+    for command, (command_payload, command_passed, exit_code) in zip(
+        producer.commands, executed, strict=True
+    ):
+        tool_versions[command.tool] = str(command_payload["tool_version"])
+        commands.append(command_payload)
+        producer_passed = producer_passed and command_passed
+        if producer_exit_code == 0 and not command_passed:
+            producer_exit_code = exit_code or 1
+    parsed_artifacts: list[tuple[ArtifactSpec, bytes, str]] = []
+    expected_exit_code = next(
+        (cmd["exit_code"] for cmd in commands if isinstance(cmd.get("exit_code"), int)),
+        None,
+    )
+    expected_branch = _quality_validation.expected_branch_coverage(producer.commands)
+    coverage_threshold = _quality_validation.expected_coverage_threshold(producer.commands)
+    build_command = _quality_validation.expected_build_command(producer.commands)
+    for artifact in producer.artifacts:
+        try:
+            path = _artifact_path(work_dir, artifact)
+            digest, payload, data = _inspect_artifact(path, artifact.parser)
+            if artifact.parser == "json":
+                if payload is None:
+                    raise QualityBundleError("quality_artifact_invalid")
+                _validate_artifact_payload(
+                    producer.name,
+                    artifact.key,
+                    payload,
+                    expected_runs=_quality_validation.expected_runs(producer.commands),
+                    expected_exit_code=(
+                        expected_exit_code
+                        if artifact.key in {"tests", "stability", "build"}
+                        else None
+                    ),
+                    expected_branch=expected_branch,
+                    coverage_threshold=coverage_threshold,
+                    build_command=build_command,
+                )
+                if _quality_validation.finding_count(artifact.key, payload):
+                    producer_passed = False
+                    producer_exit_code = producer_exit_code or 1
+        except (OSError, UnicodeError, ValueError, json.JSONDecodeError):
+            producer_passed = False
+            producer_exit_code = producer_exit_code or 1
+            continue
+        parsed_artifacts.append((artifact, data, digest))
+    producer_ended = _utc_now()
+    result_exit_code = next(
+        (
+            cmd["exit_code"]
+            for cmd in commands
+            if isinstance(cmd["exit_code"], int) and cmd["exit_code"] != 0
+        ),
+        0 if producer_passed else 1,
+    )
+    result_payload = {
+        "ended_at": producer_ended,
+        "exit_code": result_exit_code,
+        "outcome": "passed" if producer_passed else "failed",
+        "producer": producer.name,
+        "started_at": producer_started,
+        "tool_versions": tool_versions,
+        "verification": "verified" if producer_passed else "not_verified",
+    }
+    result_data = _json_bytes(result_payload)
+    parsed_artifacts.append(
+        (
+            ArtifactSpec("result", "result.json", "json"),
+            result_data,
+            hashlib.sha256(result_data).hexdigest(),
         )
-    except (OSError, subprocess.TimeoutExpired):
-        return "unavailable", False
-    text = (result.stdout or result.stderr).strip().splitlines()
-    version = text[0][:256] if text else "unavailable"
-    return version, result.returncode == 0 and version != "unavailable"
+    )
+    artifact_payloads = [
+        {
+            "format": artifact.parser,
+            "key": artifact.key,
+            "path": f"producers/{producer.name}/{artifact.relative_path}",
+            "sha256": digest,
+            "verified": producer_passed,
+        }
+        for artifact, _, digest in parsed_artifacts
+    ]
+    producer_payload: dict[str, object] = {
+        "artifacts": artifact_payloads,
+        "commands": commands,
+        "ended_at": producer_ended,
+        "name": producer.name,
+        "outcome": "passed" if producer_passed else "failed",
+        "started_at": producer_started,
+        "tool_versions": tool_versions,
+        "verification": "verified" if producer_passed else "not_verified",
+    }
+    for artifact, data, _ in parsed_artifacts:
+        _atomic_write_bytes(publish_dir / artifact.relative_path, data)
+    _atomic_write_json(publish_dir / "producer.json", producer_payload)
+    os.replace(publish_dir, pending / "producers" / producer.name)
+    shutil.rmtree(work_dir)
+    return producer_payload, producer_passed, producer_exit_code
 
 
 def _tracked_files() -> tuple[str, ...]:
@@ -302,186 +488,40 @@ def _run_quality_owned(
         return CompletedBundle(final, final / "manifest.json", passed, 0 if passed else 1)
     (pending / "producers").mkdir()
     started_at = _utc_now()
-    producer_payloads: list[dict[str, object]] = []
     seen: set[str] = set()
-    all_passed = True
-    bundle_exit_code = 0
     for producer in specs:
         if NAME.fullmatch(producer.name) is None or producer.name in seen:
             raise QualityBundleError("quality_producer_invalid")
         seen.add(producer.name)
-        work_dir = pending / f".{producer.name}-{uuid.uuid4().hex}.work"
-        publish_dir = pending / f".{producer.name}-{uuid.uuid4().hex}.publish"
-        work_dir.mkdir()
-        publish_dir.mkdir()
-        environment = os.environ.copy()
-        environment["QUALITY_OUTPUT_DIR"] = str(work_dir)
-        environment["PYTHONPATH"] = os.pathsep.join(
-            filter(None, (str(ROOT / "src"), environment.get("PYTHONPATH")))
-        )
-        producer_started = _utc_now()
-        commands: list[dict[str, object]] = []
-        producer_passed = True
-        tool_versions: dict[str, str] = {}
-        for command in producer.commands:
-            version, version_verified = _tool_version(command)
-            tool_versions[command.tool] = version
-            command_started = _utc_now()
-            error_code: str | None = None
-            try:
-                invocation = _expanded_argv(command, work_dir)
-            except QualityBundleError as error:
-                invocation = CommandInvocation(command.argv, 0, hashlib.sha256().hexdigest())
-                error_code = str(error)
-                exit_code = 1
-            else:
-                stdout_path = None
-                stdout = None
-                if command.stdout_artifact is not None:
-                    stdout_path = work_dir / command.stdout_artifact
-                    stdout_path.parent.mkdir(parents=True, exist_ok=True)
-                    stdout = stdout_path.open("wb")
-                try:
-                    try:
-                        result = subprocess.run(
-                            invocation.argv,
-                            cwd=ROOT,
-                            env=environment,
-                            stdout=stdout,
-                            check=False,
-                            timeout=producer.timeout_seconds or COMMAND_TIMEOUT_SECONDS,
-                        )
-                        exit_code = result.returncode
-                    except subprocess.TimeoutExpired:
-                        exit_code = 124
-                        error_code = "quality_command_timeout"
-                    except OSError:
-                        exit_code = 127
-                        error_code = "quality_command_unavailable"
-                finally:
-                    if stdout is not None:
-                        stdout.flush()
-                        os.fsync(stdout.fileno())
-                        stdout.close()
-            command_ended = _utc_now()
-            command_passed = exit_code == 0 and version_verified and error_code is None
-            producer_passed = producer_passed and command_passed
-            if bundle_exit_code == 0 and not command_passed:
-                bundle_exit_code = exit_code or 1
-            command_payload: dict[str, object] = {
-                "argv": list(command.argv),
-                "argv_count": len(invocation.argv),
-                "ended_at": command_ended,
-                "exit_code": exit_code,
-                "executed_argv": [
-                    argument.replace(str(work_dir), OUTPUT_DIRECTORY)
-                    for argument in invocation.argv
-                ],
-                "input_count": invocation.input_count,
-                "input_sha256": invocation.input_sha256,
-                "outcome": "passed" if command_passed else "failed",
-                "started_at": command_started,
-                "tool": command.tool,
-                "tool_version": version,
-            }
-            if error_code is not None:
-                command_payload["error_code"] = error_code
-            commands.append(command_payload)
-        parsed_artifacts: list[tuple[ArtifactSpec, bytes, str]] = []
-        expected_exit_code = next(
-            (
-                command["exit_code"]
-                for command in commands
-                if isinstance(command.get("exit_code"), int)
-            ),
-            None,
-        )
-        expected_branch = _quality_validation.expected_branch_coverage(producer.commands)
-        coverage_threshold = _quality_validation.expected_coverage_threshold(producer.commands)
-        build_command = _quality_validation.expected_build_command(producer.commands)
-        for artifact in producer.artifacts:
-            try:
-                path = _artifact_path(work_dir, artifact)
-                digest, payload, data = _inspect_artifact(path, artifact.parser)
-                if artifact.parser == "json":
-                    if payload is None:
-                        raise QualityBundleError("quality_artifact_invalid")
-                    _validate_artifact_payload(
-                        producer.name,
-                        artifact.key,
-                        payload,
-                        expected_runs=_quality_validation.expected_runs(producer.commands),
-                        expected_exit_code=(
-                            expected_exit_code
-                            if artifact.key in {"tests", "stability", "build"}
-                            else None
-                        ),
-                        expected_branch=expected_branch,
-                        coverage_threshold=coverage_threshold,
-                        build_command=build_command,
-                    )
-                    if _quality_validation.finding_count(artifact.key, payload):
-                        producer_passed = False
-                        bundle_exit_code = bundle_exit_code or 1
-            except (OSError, UnicodeError, ValueError, json.JSONDecodeError):
-                producer_passed = False
-                if bundle_exit_code == 0:
-                    bundle_exit_code = 1
-                continue
-            parsed_artifacts.append((artifact, data, digest))
-        producer_ended = _utc_now()
-        result_exit_code = next(
-            (
-                command["exit_code"]
-                for command in commands
-                if isinstance(command["exit_code"], int) and command["exit_code"] != 0
-            ),
-            0 if producer_passed else 1,
-        )
-        result_payload = {
-            "ended_at": producer_ended,
-            "exit_code": result_exit_code,
-            "outcome": "passed" if producer_passed else "failed",
-            "producer": producer.name,
-            "started_at": producer_started,
-            "tool_versions": tool_versions,
-            "verification": "verified" if producer_passed else "not_verified",
-        }
-        result_data = _json_bytes(result_payload)
-        parsed_artifacts.append(
-            (
-                ArtifactSpec("result", "result.json", "json"),
-                result_data,
-                hashlib.sha256(result_data).hexdigest(),
-            )
-        )
-        artifact_payloads = [
-            {
-                "format": artifact.parser,
-                "key": artifact.key,
-                "path": f"producers/{producer.name}/{artifact.relative_path}",
-                "sha256": digest,
-                "verified": producer_passed,
-            }
-            for artifact, _, digest in parsed_artifacts
-        ]
-        producer_payload: dict[str, object] = {
-            "artifacts": artifact_payloads,
-            "commands": commands,
-            "ended_at": producer_ended,
-            "name": producer.name,
-            "outcome": "passed" if producer_passed else "failed",
-            "started_at": producer_started,
-            "tool_versions": tool_versions,
-            "verification": "verified" if producer_passed else "not_verified",
-        }
-        for artifact, data, _ in parsed_artifacts:
-            _atomic_write_bytes(publish_dir / artifact.relative_path, data)
-        _atomic_write_json(publish_dir / "producer.json", producer_payload)
-        os.replace(publish_dir, pending / "producers" / producer.name)
-        shutil.rmtree(work_dir)
+    unique_version_probes = tuple(
+        dict.fromkeys(command.version_argv for producer in specs for command in producer.commands)
+    )
+    cpus = max(2, os.cpu_count() or 2)
+    version_results = _quality_storage.map_ordered(
+        unique_version_probes,
+        _probe_version_argv,
+        max_workers=min(8, cpus),
+    )
+    version_cache = dict(zip(unique_version_probes, version_results, strict=True))
+    command_workers = max(2, cpus // 2) if len(specs) > 1 else cpus
+    producer_results = _quality_storage.map_ordered(
+        specs,
+        lambda producer: _execute_producer(
+            producer,
+            pending=pending,
+            version_cache=version_cache,
+            command_workers=command_workers,
+        ),
+        max_workers=min(len(specs), cpus),
+    )
+    producer_payloads: list[dict[str, object]] = []
+    all_passed = True
+    bundle_exit_code = 0
+    for producer_payload, producer_passed, producer_exit_code in producer_results:
         producer_payloads.append(producer_payload)
         all_passed = all_passed and producer_passed
+        if bundle_exit_code == 0 and not producer_passed:
+            bundle_exit_code = producer_exit_code or 1
     source_consistent = True
     ending_source_digest = source.digest
     if source_probe is not None:
@@ -1291,77 +1331,7 @@ PRODUCER_SPECS = {
 
 
 def _git_source_identity() -> SourceIdentity:
-    try:
-        commit_result = subprocess.run(
-            ("git", "rev-parse", "HEAD"),
-            cwd=ROOT,
-            capture_output=True,
-            text=True,
-            check=False,
-            timeout=30,
-        )
-        status_result = subprocess.run(
-            ("git", "status", "--porcelain=v1", "--untracked-files=all"),
-            cwd=ROOT,
-            capture_output=True,
-            text=False,
-            check=False,
-            timeout=30,
-        )
-        diff_result = subprocess.run(
-            ("git", "diff", "--binary", "--no-ext-diff", "HEAD", "--"),
-            cwd=ROOT,
-            capture_output=True,
-            check=False,
-            timeout=30,
-        )
-        untracked_result = subprocess.run(
-            ("git", "ls-files", "-z", "--others", "--exclude-standard"),
-            cwd=ROOT,
-            capture_output=True,
-            check=False,
-            timeout=30,
-        )
-    except (OSError, subprocess.TimeoutExpired) as error:
-        raise QualityBundleError("quality_commit_unavailable") from error
-    commit = commit_result.stdout.strip()
-    if commit_result.returncode != 0 or COMMIT.fullmatch(commit) is None:
-        raise QualityBundleError("quality_commit_unavailable")
-    if status_result.returncode != 0 or diff_result.returncode != 0 or untracked_result.returncode:
-        raise QualityBundleError("quality_source_status_unavailable")
-    digest = hashlib.sha256()
-    digest.update(b"quality-source-v1\0")
-    digest.update(commit.lower().encode())
-    digest.update(b"\0tracked-diff\0")
-    digest.update(diff_result.stdout)
-    digest.update(b"\0untracked\0")
-    for raw_name in sorted(name for name in untracked_result.stdout.split(b"\0") if name):
-        name = os.fsdecode(raw_name)
-        relative = Path(name)
-        if relative.is_absolute() or ".." in relative.parts:
-            raise QualityBundleError("quality_source_inventory_invalid")
-        source_path = ROOT / relative
-        try:
-            metadata = source_path.lstat()
-        except OSError as error:
-            raise QualityBundleError("quality_source_inventory_changed") from error
-        digest.update(raw_name)
-        digest.update(b"\0")
-        digest.update(str(stat.S_IMODE(metadata.st_mode)).encode())
-        digest.update(b"\0")
-        try:
-            if stat.S_ISREG(metadata.st_mode):
-                with source_path.open("rb") as source_file:
-                    for chunk in iter(lambda: source_file.read(1024 * 1024), b""):
-                        digest.update(chunk)
-            elif stat.S_ISLNK(metadata.st_mode):
-                digest.update(os.fsencode(os.readlink(source_path)))
-            else:
-                raise QualityBundleError("quality_source_inventory_invalid")
-        except OSError as error:
-            raise QualityBundleError("quality_source_inventory_changed") from error
-        digest.update(b"\0")
-    return SourceIdentity(commit.lower(), digest.hexdigest(), not bool(status_result.stdout))
+    return SourceIdentity(*_quality_storage.git_source_identity(ROOT))
 
 
 def _result_payload(

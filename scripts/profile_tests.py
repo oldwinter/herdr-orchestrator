@@ -15,7 +15,9 @@ def main() -> int:
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
     profiler = cProfile.Profile()
-    status = profiler.runcall(pytest.main, ["tests/test_protocol.py", "-q"])
+    status = profiler.runcall(
+        pytest.main, ["tests/test_protocol.py", "-q", "-p", "no:cacheprovider"]
+    )
     args.output.parent.mkdir(parents=True, exist_ok=True)
     profiler.dump_stats(args.output)
     return status

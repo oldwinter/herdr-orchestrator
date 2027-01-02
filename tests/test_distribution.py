@@ -86,6 +86,50 @@ class DistributionCliCase(unittest.TestCase):
 
 
 class DistributionCliTests(DistributionCliCase):
+    _pack_holder: tempfile.TemporaryDirectory[str] | None = None
+    _pack_entry: dict[str, object] | None = None
+    _pack_tarball: Path | None = None
+
+    @classmethod
+    def _packed_repo_info(cls) -> tuple[dict[str, object], Path]:
+        if cls._pack_entry is None or cls._pack_tarball is None:
+            holder = tempfile.TemporaryDirectory(prefix="herdr-dist-pack-")
+            root = Path(holder.name)
+            npm_cache = root / "npm-cache"
+            packed = subprocess.run(
+                [
+                    "npm",
+                    "pack",
+                    "--json",
+                    "--cache",
+                    str(npm_cache),
+                    "--pack-destination",
+                    str(root),
+                ],
+                cwd=REPO_ROOT,
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=60,
+            )
+            if packed.returncode != 0:
+                holder.cleanup()
+                raise AssertionError(packed.stderr)
+            entry = npm_pack_entry(packed.stdout)
+            cls._pack_holder = holder
+            cls._pack_entry = entry
+            cls._pack_tarball = root / str(entry["filename"])
+        return cls._pack_entry, cls._pack_tarball
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        if cls._pack_holder is not None:
+            cls._pack_holder.cleanup()
+            cls._pack_holder = None
+            cls._pack_entry = None
+            cls._pack_tarball = None
+        super().tearDownClass()
+
     def test_install_help_has_no_filesystem_side_effects(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             project = Path(temporary)
@@ -147,27 +191,10 @@ class DistributionCliTests(DistributionCliCase):
         self.assertRegex(resolved["integrity"], r"^sha512-")
 
     def test_local_runtime_tarball_matches_its_own_pack_integrity(self) -> None:
-        with tempfile.TemporaryDirectory() as temporary:
-            packed = subprocess.run(
-                [
-                    "npm",
-                    "pack",
-                    "--json",
-                    "--pack-destination",
-                    temporary,
-                ],
-                cwd=REPO_ROOT,
-                capture_output=True,
-                text=True,
-                check=False,
-                timeout=30,
-            )
-            self.assertEqual(packed.returncode, 0, packed.stderr)
-            pack = npm_pack_entry(packed.stdout)
-            tarball = Path(temporary) / pack["filename"]
-            integrity = "sha512-" + base64.b64encode(
-                hashlib.sha512(tarball.read_bytes()).digest()
-            ).decode("ascii")
+        pack, tarball = self._packed_repo_info()
+        integrity = "sha512-" + base64.b64encode(
+            hashlib.sha512(tarball.read_bytes()).digest()
+        ).decode("ascii")
 
         self.assertEqual(integrity, pack["integrity"])
 
@@ -523,13 +550,12 @@ class DistributionCliTests(DistributionCliCase):
             harness = commands / "grok"
             harness.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
             harness.chmod(0o755)
-            metadata_probe = root / "metadata.jsonl"
+            metadata_probe = root / "metadata.records"
             herdr = commands / "herdr"
             herdr.write_text(
-                "#!/usr/bin/env python3\n"
-                "import json, os, sys\n"
-                "with open(os.environ['METADATA_PROBE'], 'a', encoding='utf-8') as probe:\n"
-                "    probe.write(json.dumps(sys.argv[1:]) + '\\n')\n",
+                "#!/bin/sh\n"
+                'printf "%s\\037" "$@" >> "$METADATA_PROBE"\n'
+                'printf "\\036" >> "$METADATA_PROBE"\n',
                 encoding="utf-8",
             )
             herdr.chmod(0o755)
@@ -547,8 +573,11 @@ class DistributionCliTests(DistributionCliCase):
             manager = self._run("manager", "grok", env=environment)
 
             self.assertEqual(manager.returncode, 0, manager.stderr)
+            raw_records = metadata_probe.read_text(encoding="utf-8")
             calls = [
-                json.loads(line) for line in metadata_probe.read_text(encoding="utf-8").splitlines()
+                record.removesuffix("\x1f").split("\x1f")
+                for record in raw_records.split("\x1e")
+                if record
             ]
             self.assertEqual(len(calls), 2)
             self.assertEqual(calls[0][:3], ["pane", "report-metadata", "manager-pane"])
@@ -961,7 +990,12 @@ class DistributionCliTests(DistributionCliCase):
                 encoding="utf-8",
             )
 
-            doctor = self._run("doctor", "--project", str(project))
+            doctor = self._run(
+                "doctor",
+                "--project",
+                str(project),
+                env={**os.environ, "PYTHON": "/bin/false"},
+            )
 
         self.assertEqual(doctor.returncode, 1, doctor.stderr)
         payload = json.loads(doctor.stdout)
@@ -1337,7 +1371,12 @@ class DistributionCliTests(DistributionCliCase):
             )
             self.assertEqual(workflow.read_text(encoding="utf-8"), custom)
 
-            doctor = self._run("doctor", "--project", str(project))
+            doctor = self._run(
+                "doctor",
+                "--project",
+                str(project),
+                env={**os.environ, "PYTHON": "/bin/false"},
+            )
 
             self.assertEqual(doctor.returncode, 1, doctor.stderr)
             doctor_payload = json.loads(doctor.stdout)
@@ -1501,22 +1540,7 @@ class DistributionCliTests(DistributionCliCase):
             package_directory.mkdir()
             project.mkdir()
             (project / ".git").mkdir()
-            packed = subprocess.run(
-                [
-                    "npm",
-                    "pack",
-                    "--silent",
-                    "--pack-destination",
-                    str(package_directory),
-                ],
-                cwd=REPO_ROOT,
-                capture_output=True,
-                text=True,
-                check=False,
-                timeout=30,
-            )
-            self.assertEqual(packed.returncode, 0, packed.stderr)
-            tarball = package_directory / packed.stdout.strip().splitlines()[-1]
+            _, tarball = self._packed_repo_info()
             with tarfile.open(tarball) as archive:
                 packaged_files = set(archive.getnames())
             self.assertIn(
@@ -1555,10 +1579,14 @@ class DistributionCliTests(DistributionCliCase):
                     "PATH": f"{commands}{os.pathsep}{environment['PATH']}",
                 }
             )
+            npm_cache = root / "npm-cache"
             manager = subprocess.run(
                 [
                     "npm",
                     "exec",
+                    "--offline",
+                    "--cache",
+                    str(npm_cache),
                     "--yes",
                     "--package",
                     str(tarball),
@@ -1581,6 +1609,9 @@ class DistributionCliTests(DistributionCliCase):
                 [
                     "npm",
                     "exec",
+                    "--offline",
+                    "--cache",
+                    str(npm_cache),
                     "--yes",
                     "--package",
                     str(tarball),
@@ -1616,29 +1647,36 @@ class DistributionCliTests(DistributionCliCase):
             package_directory.mkdir()
             install_directory.mkdir()
             commands.mkdir()
-            tarballs: list[Path] = []
-            for source in (REPO_ROOT, MANAGER_PACKAGE):
-                packed = subprocess.run(
-                    [
-                        "npm",
-                        "pack",
-                        "--silent",
-                        "--pack-destination",
-                        str(package_directory),
-                    ],
-                    cwd=source,
-                    capture_output=True,
-                    text=True,
-                    check=False,
-                    timeout=30,
-                )
-                self.assertEqual(packed.returncode, 0, packed.stderr)
-                tarballs.append(package_directory / packed.stdout.strip().splitlines()[-1])
+            npm_cache = root / "npm-cache"
+            packed_manager = subprocess.run(
+                [
+                    "npm",
+                    "pack",
+                    "--silent",
+                    "--cache",
+                    str(npm_cache),
+                    "--pack-destination",
+                    str(package_directory),
+                ],
+                cwd=MANAGER_PACKAGE,
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=30,
+            )
+            self.assertEqual(packed_manager.returncode, 0, packed_manager.stderr)
+            _, repo_tarball = self._packed_repo_info()
+            tarballs = [
+                repo_tarball,
+                package_directory / packed_manager.stdout.strip().splitlines()[-1],
+            ]
             installed = subprocess.run(
                 [
                     "npm",
                     "install",
                     "--offline",
+                    "--cache",
+                    str(npm_cache),
                     "--ignore-scripts",
                     "--no-package-lock",
                     *map(str, tarballs),

@@ -39,33 +39,65 @@ def installer_crash_matrix(function):
 
 
 class InstallerJournalPackedTests(unittest.TestCase):
+    _packed_root: tempfile.TemporaryDirectory[str] | None = None
+    _packed_tarball: Path | None = None
+    _packed_files: set[str] = set()
+    _extracted_package: Path | None = None
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        super().setUpClass()
+        holder = tempfile.TemporaryDirectory(prefix="herdr-packed-installer-")
+        root = Path(holder.name).resolve()
+        package_directory = root / "package"
+        extracted = root / "extracted"
+        npm_cache = root / "npm-cache"
+        package_directory.mkdir()
+        extracted.mkdir()
+        packed = subprocess.run(
+            [
+                "npm",
+                "pack",
+                "--silent",
+                "--cache",
+                str(npm_cache),
+                "--pack-destination",
+                str(package_directory),
+            ],
+            cwd=REPO_ROOT,
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=60,
+        )
+        if packed.returncode != 0:
+            holder.cleanup()
+            raise AssertionError(packed.stderr)
+        tarball = package_directory / packed.stdout.strip().splitlines()[-1]
+        with tarfile.open(tarball) as archive:
+            packaged_files = set(archive.getnames())
+            archive.extractall(extracted, filter="data")
+        cls._packed_root = holder
+        cls._packed_tarball = tarball
+        cls._packed_files = packaged_files
+        cls._extracted_package = extracted / "package"
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        if cls._packed_root is not None:
+            cls._packed_root.cleanup()
+            cls._packed_root = None
+            cls._packed_tarball = None
+            cls._packed_files = set()
+            cls._extracted_package = None
+        super().tearDownClass()
+
     @installer_crash_matrix
     def test_packed_installer_recovers_after_every_durable_mutation(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary).resolve()
-            package_directory = root / "package"
-            extracted = root / "extracted"
-            package_directory.mkdir()
-            extracted.mkdir()
-            packed = subprocess.run(
-                [
-                    "npm",
-                    "pack",
-                    "--silent",
-                    "--pack-destination",
-                    str(package_directory),
-                ],
-                cwd=REPO_ROOT,
-                capture_output=True,
-                text=True,
-                check=False,
-                timeout=30,
-            )
-            self.assertEqual(packed.returncode, 0, packed.stderr)
-            tarball = package_directory / packed.stdout.strip().splitlines()[-1]
-            with tarfile.open(tarball) as archive:
-                packaged_files = set(archive.getnames())
-                archive.extractall(extracted, filter="data")
+            assert self._extracted_package is not None
+            packaged_files = self._packed_files
             self.assertIn("package/bin/installer-journal.mjs", packaged_files)
             self.assertNotIn(
                 "package/tests/installer_fault_adapter.mjs",
@@ -75,7 +107,7 @@ class InstallerJournalPackedTests(unittest.TestCase):
                 "package/tests/installer_fault_loader.mjs",
                 packaged_files,
             )
-            journal_source = (extracted / "package/bin/installer-journal.mjs").read_text(
+            journal_source = (self._extracted_package / "bin/installer-journal.mjs").read_text(
                 encoding="utf-8"
             )
             for forbidden in (
@@ -87,7 +119,7 @@ class InstallerJournalPackedTests(unittest.TestCase):
             ):
                 with self.subTest(forbidden=forbidden):
                     self.assertNotIn(forbidden, journal_source)
-            packed_cli = extracted / "package/bin/herdr-orchestrator.mjs"
+            packed_cli = self._extracted_package / "bin/herdr-orchestrator.mjs"
 
             def initialize_project(project: Path) -> None:
                 initialized = subprocess.run(
@@ -259,337 +291,339 @@ class InstallerJournalPackedTests(unittest.TestCase):
 
             mutation_counts: dict[str, int] = {}
             recovery_mutation_counts: dict[str, int] = {}
-            for operation in ("install", "upgrade", "uninstall"):
-                with self.subTest(operation=operation):
-                    template = root / f"template-{operation}"
-                    setup_project(template, operation)
-                    expected_project = root / f"expected-{operation}"
-                    shutil.copytree(template, expected_project)
-                    initial_mutation_log = root / f"initial-labels-{operation}.txt"
-                    expected_run = run_cli(
-                        expected_project,
+            per_operation_workers = max(2, min(8, (os.cpu_count() or 4) // 2))
+
+            def run_operation(operation: str) -> tuple[str, int, int]:
+                template = root / f"template-{operation}"
+                setup_project(template, operation)
+                expected_project = root / f"expected-{operation}"
+                shutil.copytree(template, expected_project)
+                initial_mutation_log = root / f"initial-labels-{operation}.txt"
+                expected_run = run_cli(
+                    expected_project,
+                    operation_arguments(operation),
+                    extra_environment={
+                        "HERDR_ORCHESTRATOR_TEST_MUTATION_LOG": str(initial_mutation_log)
+                    },
+                )
+                self.assertEqual(expected_run.returncode, 0, expected_run.stderr)
+                expected_snapshot = snapshot(expected_project)
+                initial_events = [
+                    json.loads(line)
+                    for line in initial_mutation_log.read_text(encoding="utf-8").splitlines()
+                ]
+                self.assertGreater(len(initial_events), 0)
+                initial_cutoffs = unique_mutation_cutoffs(
+                    initial_events,
+                    expected_project,
+                )
+                self.assertEqual(len(initial_cutoffs), len(initial_events))
+
+                def matrix_boundary(label: str) -> str:
+                    if label.startswith("journal:owner:removed:"):
+                        return "journal:owner:removed:<owner>"
+                    return label
+
+                selected_cutoffs = {
+                    matrix_boundary(label.rsplit(":", 1)[0]): index
+                    for index, label in (
+                        initial_cutoffs[0],
+                        initial_cutoffs[len(initial_cutoffs) // 2],
+                        initial_cutoffs[-1],
+                    )
+                }
+
+                def matrix_setup(case_root: Path, template: Path = template) -> Path:
+                    project = case_root / "project"
+                    shutil.copytree(template, project)
+                    return project
+
+                def matrix_run(
+                    project: Path,
+                    boundary: str | None,
+                    operation: str = operation,
+                    selected_cutoffs: dict[str, int] = selected_cutoffs,
+                ) -> None:
+                    mutation_log = project.parent / "mutations.jsonl"
+                    outcome = run_cli(
+                        project,
                         operation_arguments(operation),
+                        interrupt_after=selected_cutoffs[boundary] if boundary else None,
                         extra_environment={
-                            "HERDR_ORCHESTRATOR_TEST_MUTATION_LOG": str(initial_mutation_log)
+                            "HERDR_ORCHESTRATOR_TEST_MUTATION_LOG": str(mutation_log)
                         },
                     )
-                    self.assertEqual(expected_run.returncode, 0, expected_run.stderr)
-                    expected_snapshot = snapshot(expected_project)
-                    initial_events = [
-                        json.loads(line)
-                        for line in initial_mutation_log.read_text(encoding="utf-8").splitlines()
-                    ]
-                    self.assertGreater(len(initial_events), 0)
-                    initial_cutoffs = unique_mutation_cutoffs(
-                        initial_events,
-                        expected_project,
-                    )
-                    self.assertEqual(len(initial_cutoffs), len(initial_events))
+                    if boundary is not None:
+                        self.assertEqual(outcome.returncode, 86, outcome.stderr)
+                        events = mutation_log.read_text(encoding="utf-8").splitlines()
+                        self.assertEqual(len(events), selected_cutoffs[boundary])
+                        event = json.loads(events[-1])
+                        normalized = event["label"].replace(str(project.resolve()), "<project>")
+                        self.assertEqual(matrix_boundary(normalized), boundary)
+                        raise CrashInjected(boundary)
+                    self.assertEqual(outcome.returncode, 0, outcome.stderr)
 
-                    def matrix_boundary(label: str) -> str:
-                        if label.startswith("journal:owner:removed:"):
-                            return "journal:owner:removed:<owner>"
-                        return label
+                def matrix_restart(
+                    project: Path,
+                    operation: str = operation,
+                    expected_snapshot: dict[str, object] = expected_snapshot,
+                ) -> None:
+                    outcome = run_cli(project, operation_arguments(operation))
+                    self.assertEqual(outcome.returncode, 0, outcome.stderr)
+                    assert_recovered(project, operation, expected_snapshot, "shared matrix")
 
-                    selected_cutoffs = {
-                        matrix_boundary(label.rsplit(":", 1)[0]): index
-                        for index, label in (
-                            initial_cutoffs[0],
-                            initial_cutoffs[len(initial_cutoffs) // 2],
-                            initial_cutoffs[-1],
-                        )
-                    }
+                run_public_operation_crash_matrix(
+                    selected_cutoffs,
+                    setup=matrix_setup,
+                    run=matrix_run,
+                    restart=matrix_restart,
+                    observe=snapshot,
+                )
 
-                    def matrix_setup(case_root: Path, template: Path = template) -> Path:
-                        project = case_root / "project"
-                        shutil.copytree(template, project)
-                        return project
-
-                    def matrix_run(
-                        project: Path,
-                        boundary: str | None,
-                        operation: str = operation,
-                        selected_cutoffs: dict[str, int] = selected_cutoffs,
-                    ) -> None:
-                        mutation_log = project.parent / "mutations.jsonl"
-                        outcome = run_cli(
-                            project,
-                            operation_arguments(operation),
-                            interrupt_after=selected_cutoffs[boundary] if boundary else None,
-                            extra_environment={
-                                "HERDR_ORCHESTRATOR_TEST_MUTATION_LOG": str(mutation_log)
-                            },
-                        )
-                        if boundary is not None:
-                            self.assertEqual(outcome.returncode, 86, outcome.stderr)
-                            events = mutation_log.read_text(encoding="utf-8").splitlines()
-                            self.assertEqual(len(events), selected_cutoffs[boundary])
-                            event = json.loads(events[-1])
-                            normalized = event["label"].replace(str(project.resolve()), "<project>")
-                            self.assertEqual(matrix_boundary(normalized), boundary)
-                            raise CrashInjected(boundary)
-                        self.assertEqual(outcome.returncode, 0, outcome.stderr)
-
-                    def matrix_restart(
-                        project: Path,
-                        operation: str = operation,
-                        expected_snapshot: dict[str, object] = expected_snapshot,
-                    ) -> None:
-                        outcome = run_cli(project, operation_arguments(operation))
-                        self.assertEqual(outcome.returncode, 0, outcome.stderr)
-                        assert_recovered(project, operation, expected_snapshot, "shared matrix")
-
-                    run_public_operation_crash_matrix(
-                        selected_cutoffs,
-                        setup=matrix_setup,
-                        run=matrix_run,
-                        restart=matrix_restart,
-                        observe=snapshot,
-                    )
-
-                    def run_initial_cutoff(
-                        cutoff: tuple[int, str],
-                        *,
-                        operation: str = operation,
-                        template: Path = template,
-                        expected_snapshot: dict[str, object] = expected_snapshot,
-                    ) -> None:
-                        interrupt_after, mutation_label = cutoff
-                        project = root / f"{operation}-{interrupt_after}"
-                        shutil.copytree(template, project)
-                        interrupted = run_cli(
-                            project,
-                            operation_arguments(operation),
-                            interrupt_after=interrupt_after,
-                        )
-                        self.assertEqual(
-                            interrupted.returncode,
-                            86,
-                            f"{mutation_label}: {interrupted.stderr}",
-                        )
-                        recovered = run_cli(
-                            project,
-                            operation_arguments(operation),
-                        )
-                        self.assertEqual(recovered.returncode, 0, recovered.stderr)
-                        assert_recovered(
-                            project,
-                            operation,
-                            expected_snapshot,
-                            f"{operation} initial mutation {mutation_label}",
-                        )
-
-                    with ThreadPoolExecutor(
-                        max_workers=min(8, len(initial_cutoffs)),
-                    ) as executor:
-                        list(executor.map(run_initial_cutoff, initial_cutoffs))
-                    mutation_counts[operation] = len(initial_cutoffs)
-
-                    recovery_base = root / f"recovery-base-{operation}"
-                    shutil.copytree(template, recovery_base)
-                    interrupted_base = run_cli(
-                        recovery_base,
+                def run_initial_cutoff(
+                    cutoff: tuple[int, str],
+                    *,
+                    operation: str = operation,
+                    template: Path = template,
+                    expected_snapshot: dict[str, object] = expected_snapshot,
+                ) -> None:
+                    interrupt_after, mutation_label = cutoff
+                    project = root / f"{operation}-{interrupt_after}"
+                    shutil.copytree(template, project)
+                    interrupted = run_cli(
+                        project,
                         operation_arguments(operation),
-                        extra_environment={
-                            "HERDR_ORCHESTRATOR_TEST_INTERRUPT_AT_LABEL": (
-                                "temporary:journal:owner:created"
-                            )
-                        },
+                        interrupt_after=interrupt_after,
                     )
                     self.assertEqual(
-                        interrupted_base.returncode,
+                        interrupted.returncode,
                         86,
-                        interrupted_base.stderr,
-                    )
-                    self.assertEqual(
-                        len(
-                            list(
-                                (recovery_base / ".herdr-orchestrator").glob(
-                                    ".install-journal.*.owner"
-                                )
-                            )
-                        ),
-                        1,
-                    )
-                    self.assertFalse(
-                        (recovery_base / ".herdr-orchestrator/install-journal.json").exists()
-                    )
-                    recovery_discovery_project = root / f"recovery-discovery-{operation}"
-                    shutil.copytree(recovery_base, recovery_discovery_project)
-                    relocate_active_journal(recovery_discovery_project)
-                    recovery_mutation_log = root / f"recovery-labels-{operation}.txt"
-                    recovery_discovery = run_cli(
-                        recovery_discovery_project,
-                        operation_arguments(operation),
-                        extra_environment={
-                            "HERDR_ORCHESTRATOR_TEST_MUTATION_LOG": str(recovery_mutation_log)
-                        },
-                    )
-                    self.assertEqual(
-                        recovery_discovery.returncode,
-                        0,
-                        recovery_discovery.stderr,
-                    )
-                    assert_recovered(
-                        recovery_discovery_project,
-                        operation,
-                        expected_snapshot,
-                        f"{operation} recovery label discovery",
-                    )
-                    recovery_events = [
-                        json.loads(line)
-                        for line in recovery_mutation_log.read_text(encoding="utf-8").splitlines()
-                    ]
-                    self.assertIn(
-                        "journal:published:recovered",
-                        [event["label"] for event in recovery_events],
-                    )
-                    recovery_cutoffs = unique_mutation_cutoffs(
-                        recovery_events,
-                        recovery_discovery_project,
-                    )
-                    self.assertEqual(len(recovery_cutoffs), len(recovery_events))
-
-                    def run_recovery_cutoff(
-                        cutoff: tuple[int, str],
-                        *,
-                        operation: str = operation,
-                        recovery_base: Path = recovery_base,
-                        expected_snapshot: dict[str, object] = expected_snapshot,
-                    ) -> None:
-                        interrupt_after, mutation_label = cutoff
-                        project = root / f"recovery-{operation}-{interrupt_after}"
-                        shutil.copytree(recovery_base, project)
-                        relocate_active_journal(project)
-                        interrupted = run_cli(
-                            project,
-                            operation_arguments(operation),
-                            interrupt_after=interrupt_after,
-                        )
-                        self.assertEqual(
-                            interrupted.returncode,
-                            86,
-                            f"{mutation_label}: {interrupted.stderr}",
-                        )
-                        recovered = run_cli(
-                            project,
-                            operation_arguments(operation),
-                        )
-                        self.assertEqual(recovered.returncode, 0, recovered.stderr)
-                        assert_recovered(
-                            project,
-                            operation,
-                            expected_snapshot,
-                            f"{operation} recovery mutation {mutation_label}",
-                        )
-
-                    with ThreadPoolExecutor(
-                        max_workers=min(8, len(recovery_cutoffs)),
-                    ) as executor:
-                        list(executor.map(run_recovery_cutoff, recovery_cutoffs))
-                    recovery_mutation_counts[operation] = len(recovery_cutoffs)
-
-                    recovered_publication_project = root / f"recovered-publication-{operation}"
-                    shutil.copytree(
-                        recovery_base,
-                        recovered_publication_project,
-                    )
-                    relocate_active_journal(recovered_publication_project)
-                    recovered_publication = run_cli(
-                        recovered_publication_project,
-                        operation_arguments(operation),
-                        extra_environment={
-                            "HERDR_ORCHESTRATOR_TEST_INTERRUPT_AT_LABEL": (
-                                "journal:published:recovered"
-                            )
-                        },
-                    )
-                    self.assertEqual(
-                        recovered_publication.returncode,
-                        86,
-                        recovered_publication.stderr,
-                    )
-                    self.assertTrue(
-                        (
-                            recovered_publication_project
-                            / ".herdr-orchestrator/install-journal.json"
-                        ).is_file()
+                        f"{mutation_label}: {interrupted.stderr}",
                     )
                     recovered = run_cli(
-                        recovered_publication_project,
+                        project,
                         operation_arguments(operation),
                     )
                     self.assertEqual(recovered.returncode, 0, recovered.stderr)
                     assert_recovered(
-                        recovered_publication_project,
+                        project,
                         operation,
                         expected_snapshot,
-                        f"{operation} recovered publication chain",
+                        f"{operation} initial mutation {mutation_label}",
                     )
 
-                    temporary_removal_project = root / f"temporary-removal-{operation}"
-                    shutil.copytree(template, temporary_removal_project)
-                    published = run_cli(
-                        temporary_removal_project,
+                with ThreadPoolExecutor(
+                    max_workers=min(per_operation_workers, len(initial_cutoffs)),
+                ) as executor:
+                    list(executor.map(run_initial_cutoff, initial_cutoffs))
+
+                recovery_base = root / f"recovery-base-{operation}"
+                shutil.copytree(template, recovery_base)
+                interrupted_base = run_cli(
+                    recovery_base,
+                    operation_arguments(operation),
+                    extra_environment={
+                        "HERDR_ORCHESTRATOR_TEST_INTERRUPT_AT_LABEL": (
+                            "temporary:journal:owner:created"
+                        )
+                    },
+                )
+                self.assertEqual(
+                    interrupted_base.returncode,
+                    86,
+                    interrupted_base.stderr,
+                )
+                self.assertEqual(
+                    len(
+                        list(
+                            (recovery_base / ".herdr-orchestrator").glob(".install-journal.*.owner")
+                        )
+                    ),
+                    1,
+                )
+                self.assertFalse(
+                    (recovery_base / ".herdr-orchestrator/install-journal.json").exists()
+                )
+                recovery_discovery_project = root / f"recovery-discovery-{operation}"
+                shutil.copytree(recovery_base, recovery_discovery_project)
+                relocate_active_journal(recovery_discovery_project)
+                recovery_mutation_log = root / f"recovery-labels-{operation}.txt"
+                recovery_discovery = run_cli(
+                    recovery_discovery_project,
+                    operation_arguments(operation),
+                    extra_environment={
+                        "HERDR_ORCHESTRATOR_TEST_MUTATION_LOG": str(recovery_mutation_log)
+                    },
+                )
+                self.assertEqual(
+                    recovery_discovery.returncode,
+                    0,
+                    recovery_discovery.stderr,
+                )
+                assert_recovered(
+                    recovery_discovery_project,
+                    operation,
+                    expected_snapshot,
+                    f"{operation} recovery label discovery",
+                )
+                recovery_events = [
+                    json.loads(line)
+                    for line in recovery_mutation_log.read_text(encoding="utf-8").splitlines()
+                ]
+                self.assertIn(
+                    "journal:published:recovered",
+                    [event["label"] for event in recovery_events],
+                )
+                recovery_cutoffs = unique_mutation_cutoffs(
+                    recovery_events,
+                    recovery_discovery_project,
+                )
+                self.assertEqual(len(recovery_cutoffs), len(recovery_events))
+
+                def run_recovery_cutoff(
+                    cutoff: tuple[int, str],
+                    *,
+                    operation: str = operation,
+                    recovery_base: Path = recovery_base,
+                    expected_snapshot: dict[str, object] = expected_snapshot,
+                ) -> None:
+                    interrupt_after, mutation_label = cutoff
+                    project = root / f"recovery-{operation}-{interrupt_after}"
+                    shutil.copytree(recovery_base, project)
+                    relocate_active_journal(project)
+                    interrupted = run_cli(
+                        project,
                         operation_arguments(operation),
-                        extra_environment={
-                            "HERDR_ORCHESTRATOR_TEST_INTERRUPT_AT_LABEL": ("journal:published")
-                        },
-                    )
-                    self.assertEqual(published.returncode, 86, published.stderr)
-                    progress_temporary = run_cli(
-                        temporary_removal_project,
-                        operation_arguments(operation),
-                        extra_environment={
-                            "HERDR_ORCHESTRATOR_TEST_INTERRUPT_AT_LABEL_PREFIX": (
-                                "temporary:journal:"
-                            )
-                        },
+                        interrupt_after=interrupt_after,
                     )
                     self.assertEqual(
-                        progress_temporary.returncode,
+                        interrupted.returncode,
                         86,
-                        progress_temporary.stderr,
-                    )
-                    self.assertTrue(
-                        list(
-                            (temporary_removal_project / ".herdr-orchestrator").glob(
-                                ".install-journal.*.tmp"
-                            )
-                        )
-                    )
-                    temporary_removed = run_cli(
-                        temporary_removal_project,
-                        operation_arguments(operation),
-                        extra_environment={
-                            "HERDR_ORCHESTRATOR_TEST_INTERRUPT_AT_LABEL_PREFIX": (
-                                "journal:temporary:removed:"
-                            )
-                        },
-                    )
-                    self.assertEqual(
-                        temporary_removed.returncode,
-                        86,
-                        temporary_removed.stderr,
-                    )
-                    self.assertFalse(
-                        list(
-                            (temporary_removal_project / ".herdr-orchestrator").glob(
-                                ".install-journal.*.tmp"
-                            )
-                        )
+                        f"{mutation_label}: {interrupted.stderr}",
                     )
                     recovered = run_cli(
-                        temporary_removal_project,
+                        project,
                         operation_arguments(operation),
                     )
                     self.assertEqual(recovered.returncode, 0, recovered.stderr)
                     assert_recovered(
-                        temporary_removal_project,
+                        project,
                         operation,
                         expected_snapshot,
-                        f"{operation} temporary removal chain",
+                        f"{operation} recovery mutation {mutation_label}",
                     )
+
+                with ThreadPoolExecutor(
+                    max_workers=min(per_operation_workers, len(recovery_cutoffs)),
+                ) as executor:
+                    list(executor.map(run_recovery_cutoff, recovery_cutoffs))
+
+                recovered_publication_project = root / f"recovered-publication-{operation}"
+                shutil.copytree(
+                    recovery_base,
+                    recovered_publication_project,
+                )
+                relocate_active_journal(recovered_publication_project)
+                recovered_publication = run_cli(
+                    recovered_publication_project,
+                    operation_arguments(operation),
+                    extra_environment={
+                        "HERDR_ORCHESTRATOR_TEST_INTERRUPT_AT_LABEL": (
+                            "journal:published:recovered"
+                        )
+                    },
+                )
+                self.assertEqual(
+                    recovered_publication.returncode,
+                    86,
+                    recovered_publication.stderr,
+                )
+                self.assertTrue(
+                    (
+                        recovered_publication_project / ".herdr-orchestrator/install-journal.json"
+                    ).is_file()
+                )
+                recovered = run_cli(
+                    recovered_publication_project,
+                    operation_arguments(operation),
+                )
+                self.assertEqual(recovered.returncode, 0, recovered.stderr)
+                assert_recovered(
+                    recovered_publication_project,
+                    operation,
+                    expected_snapshot,
+                    f"{operation} recovered publication chain",
+                )
+
+                temporary_removal_project = root / f"temporary-removal-{operation}"
+                shutil.copytree(template, temporary_removal_project)
+                published = run_cli(
+                    temporary_removal_project,
+                    operation_arguments(operation),
+                    extra_environment={
+                        "HERDR_ORCHESTRATOR_TEST_INTERRUPT_AT_LABEL": ("journal:published")
+                    },
+                )
+                self.assertEqual(published.returncode, 86, published.stderr)
+                progress_temporary = run_cli(
+                    temporary_removal_project,
+                    operation_arguments(operation),
+                    extra_environment={
+                        "HERDR_ORCHESTRATOR_TEST_INTERRUPT_AT_LABEL_PREFIX": ("temporary:journal:")
+                    },
+                )
+                self.assertEqual(
+                    progress_temporary.returncode,
+                    86,
+                    progress_temporary.stderr,
+                )
+                self.assertTrue(
+                    list(
+                        (temporary_removal_project / ".herdr-orchestrator").glob(
+                            ".install-journal.*.tmp"
+                        )
+                    )
+                )
+                temporary_removed = run_cli(
+                    temporary_removal_project,
+                    operation_arguments(operation),
+                    extra_environment={
+                        "HERDR_ORCHESTRATOR_TEST_INTERRUPT_AT_LABEL_PREFIX": (
+                            "journal:temporary:removed:"
+                        )
+                    },
+                )
+                self.assertEqual(
+                    temporary_removed.returncode,
+                    86,
+                    temporary_removed.stderr,
+                )
+                self.assertFalse(
+                    list(
+                        (temporary_removal_project / ".herdr-orchestrator").glob(
+                            ".install-journal.*.tmp"
+                        )
+                    )
+                )
+                recovered = run_cli(
+                    temporary_removal_project,
+                    operation_arguments(operation),
+                )
+                self.assertEqual(recovered.returncode, 0, recovered.stderr)
+                assert_recovered(
+                    temporary_removal_project,
+                    operation,
+                    expected_snapshot,
+                    f"{operation} temporary removal chain",
+                )
+                return operation, len(initial_cutoffs), len(recovery_cutoffs)
+
+            with ThreadPoolExecutor(max_workers=3) as executor:
+                for operation, initial_count, recovery_count in executor.map(
+                    run_operation, ("install", "upgrade", "uninstall")
+                ):
+                    mutation_counts[operation] = initial_count
+                    recovery_mutation_counts[operation] = recovery_count
 
             self.assertGreater(mutation_counts["install"], 20)
             self.assertGreater(mutation_counts["upgrade"], 4)
@@ -602,29 +636,8 @@ class InstallerJournalPackedTests(unittest.TestCase):
     def test_current_package_recovers_pre_owner_pre_mode_v1_journals(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary).resolve()
-            package_directory = root / "package"
-            extracted = root / "extracted"
-            package_directory.mkdir()
-            extracted.mkdir()
-            packed = subprocess.run(
-                [
-                    "npm",
-                    "pack",
-                    "--silent",
-                    "--pack-destination",
-                    str(package_directory),
-                ],
-                cwd=REPO_ROOT,
-                capture_output=True,
-                text=True,
-                check=False,
-                timeout=30,
-            )
-            self.assertEqual(packed.returncode, 0, packed.stderr)
-            tarball = package_directory / packed.stdout.strip().splitlines()[-1]
-            with tarfile.open(tarball) as archive:
-                archive.extractall(extracted, filter="data")
-            packed_cli = extracted / "package/bin/herdr-orchestrator.mjs"
+            assert self._extracted_package is not None
+            packed_cli = self._extracted_package / "bin/herdr-orchestrator.mjs"
 
             def run_cli(
                 project: Path,
@@ -723,97 +736,91 @@ class InstallerJournalPackedTests(unittest.TestCase):
                     journal_path.unlink()
 
             for operation in ("install", "upgrade", "uninstall"):
+                template = root / f"template-{operation}"
+                setup(template, operation)
                 expected_project = root / f"expected-{operation}"
-                setup(expected_project, operation)
+                shutil.copytree(template, expected_project)
                 if operation != "uninstall":
                     expected = run_cli(expected_project, arguments(operation))
                     self.assertEqual(expected.returncode, 0, expected.stderr)
                     expected_snapshot = snapshot(expected_project)
-                for claim_state in (
-                    "published-and-temporary",
-                    "temporary-only",
-                    "published-only",
-                ):
-                    with self.subTest(
-                        operation=operation,
-                        claim_state=claim_state,
-                    ):
-                        project = root / f"legacy-{operation}-{claim_state}"
-                        setup(project, operation)
-                        before_snapshot = snapshot(project)
-                        interrupted = run_cli(
-                            project,
-                            arguments(operation),
-                            interrupt=True,
-                        )
-                        self.assertEqual(interrupted.returncode, 86, interrupted.stderr)
-                        downgrade(project, claim_state)
+                else:
+                    expected_snapshot = {}
 
-                        recovered = run_cli(project, arguments(operation))
+                def run_legacy_claim_case(
+                    claim_state: str,
+                    *,
+                    operation: str = operation,
+                    template: Path = template,
+                    expected_snapshot: dict[str, object] = expected_snapshot,
+                ) -> None:
+                    project = root / f"legacy-{operation}-{claim_state}"
+                    shutil.copytree(template, project)
+                    before_snapshot = snapshot(project)
+                    interrupted = run_cli(
+                        project,
+                        arguments(operation),
+                        interrupt=True,
+                    )
+                    self.assertEqual(interrupted.returncode, 86, interrupted.stderr)
+                    downgrade(project, claim_state)
 
-                        if operation == "uninstall":
-                            self.assertEqual(recovered.returncode, 1, recovered.stderr)
-                            payload = json.loads(recovered.stdout)
-                            self.assertFalse(payload["ok"])
-                            self.assertTrue(payload["preserved"])
-                        else:
-                            self.assertEqual(recovered.returncode, 0, recovered.stderr)
-                        doctor = run_cli(
-                            project,
-                            ["doctor"],
-                            extra_environment={"PYTHON": "/bin/false"},
+                    recovered = run_cli(project, arguments(operation))
+
+                    if operation == "uninstall":
+                        self.assertEqual(recovered.returncode, 1, recovered.stderr)
+                        payload = json.loads(recovered.stdout)
+                        self.assertFalse(payload["ok"])
+                        self.assertTrue(payload["preserved"])
+                    else:
+                        self.assertEqual(recovered.returncode, 0, recovered.stderr)
+                    doctor = run_cli(
+                        project,
+                        ["doctor"],
+                        extra_environment={"PYTHON": "/bin/false"},
+                    )
+                    self.assertEqual(doctor.returncode, 1, doctor.stderr)
+                    installation = json.loads(doctor.stdout)["installation"]
+                    self.assertFalse(installation["journal"]["active"])
+                    if operation == "uninstall":
+                        self.assertFalse(installation["manifest"])
+                        after_snapshot = snapshot(project)
+                        for path, state in before_snapshot["files"].items():
+                            if path == ".herdr-orchestrator/manifest.json":
+                                self.assertNotIn(path, after_snapshot["files"])
+                            else:
+                                self.assertEqual(after_snapshot["files"].get(path), state)
+                        self.assertEqual(after_snapshot["exclude"], before_snapshot["exclude"])
+                    else:
+                        self.assertEqual(snapshot(project), expected_snapshot)
+                    repeated = run_cli(project, arguments(operation))
+                    if operation == "uninstall":
+                        self.assertEqual(repeated.returncode, 1, repeated.stderr)
+                        self.assertTrue(json.loads(repeated.stdout)["preserved"])
+                    else:
+                        self.assertEqual(repeated.returncode, 0, repeated.stderr)
+                        self.assertEqual(snapshot(project), expected_snapshot)
+
+                with ThreadPoolExecutor(max_workers=3) as executor:
+                    list(
+                        executor.map(
+                            run_legacy_claim_case,
+                            (
+                                "published-and-temporary",
+                                "temporary-only",
+                                "published-only",
+                            ),
                         )
-                        self.assertEqual(doctor.returncode, 1, doctor.stderr)
-                        installation = json.loads(doctor.stdout)["installation"]
-                        self.assertFalse(installation["journal"]["active"])
-                        if operation == "uninstall":
-                            self.assertFalse(installation["manifest"])
-                            after_snapshot = snapshot(project)
-                            for path, state in before_snapshot["files"].items():
-                                if path == ".herdr-orchestrator/manifest.json":
-                                    self.assertNotIn(path, after_snapshot["files"])
-                                else:
-                                    self.assertEqual(after_snapshot["files"].get(path), state)
-                            self.assertEqual(after_snapshot["exclude"], before_snapshot["exclude"])
-                        else:
-                            self.assertEqual(snapshot(project), expected_snapshot)
-                        repeated = run_cli(project, arguments(operation))
-                        if operation == "uninstall":
-                            self.assertEqual(repeated.returncode, 1, repeated.stderr)
-                            self.assertTrue(json.loads(repeated.stdout)["preserved"])
-                        else:
-                            self.assertEqual(repeated.returncode, 0, repeated.stderr)
-                            self.assertEqual(snapshot(project), expected_snapshot)
+                    )
 
     @installer_crash_matrix
     def test_packed_legacy_mode_adjustment_is_recoverable_after_interrupt(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary).resolve()
-            package_directory = root / "package"
-            extracted = root / "extracted"
+            assert self._extracted_package is not None
             project = root / "project"
             expected_project = root / "expected"
-            package_directory.mkdir()
-            extracted.mkdir()
-            packed = subprocess.run(
-                [
-                    "npm",
-                    "pack",
-                    "--silent",
-                    "--pack-destination",
-                    str(package_directory),
-                ],
-                cwd=REPO_ROOT,
-                capture_output=True,
-                text=True,
-                check=False,
-                timeout=30,
-            )
-            self.assertEqual(packed.returncode, 0, packed.stderr)
-            tarball = package_directory / packed.stdout.strip().splitlines()[-1]
-            with tarfile.open(tarball) as archive:
-                archive.extractall(extracted, filter="data")
-            packed_cli = extracted / "package/bin/herdr-orchestrator.mjs"
+            packed_cli = self._extracted_package / "bin/herdr-orchestrator.mjs"
 
             def initialize(target: Path) -> None:
                 initialized = subprocess.run(
@@ -1245,34 +1252,10 @@ class InstallerJournalPackedTests(unittest.TestCase):
     def test_current_package_finishes_an_older_package_transaction_first(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary).resolve()
-            package_directory = root / "packages"
-            current_directory = root / "current"
-            older_directory = root / "older"
-            package_directory.mkdir()
-            current_directory.mkdir()
-            older_directory.mkdir()
-            packed = subprocess.run(
-                [
-                    "npm",
-                    "pack",
-                    "--silent",
-                    "--pack-destination",
-                    str(package_directory),
-                ],
-                cwd=REPO_ROOT,
-                capture_output=True,
-                text=True,
-                check=False,
-                timeout=30,
-            )
-            self.assertEqual(packed.returncode, 0, packed.stderr)
-            tarball = package_directory / packed.stdout.strip().splitlines()[-1]
-            with tarfile.open(tarball) as archive:
-                archive.extractall(current_directory, filter="data")
-            with tarfile.open(tarball) as archive:
-                archive.extractall(older_directory, filter="data")
-            current_package = current_directory / "package"
-            older_package = older_directory / "package"
+            assert self._extracted_package is not None
+            current_package = self._extracted_package
+            older_package = root / "older/package"
+            shutil.copytree(self._extracted_package, older_package)
             older_metadata_path = older_package / "package.json"
             older_metadata = json.loads(older_metadata_path.read_text(encoding="utf-8"))
             older_metadata["version"] = "0.1.5"

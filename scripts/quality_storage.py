@@ -6,10 +6,13 @@ import fcntl
 import hashlib
 import json
 import os
+import re
 import shutil
 import stat
+import subprocess
 import tempfile
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path
@@ -17,6 +20,111 @@ from pathlib import Path
 from quality_validation import QualityBundleError
 
 MAX_ARTIFACT_BYTES = 64 * 1024 * 1024
+_COMMIT = re.compile(r"[0-9a-fA-F]{40}")
+
+
+def map_ordered[ItemT, ResultT](
+    items: Sequence[ItemT],
+    worker: Callable[[ItemT], ResultT],
+    *,
+    max_workers: int,
+) -> list[ResultT]:
+    """Execute worker over items, preserving input order without extra threads for len<=1."""
+    if len(items) <= 1 or max_workers <= 1:
+        return [worker(item) for item in items]
+    with ThreadPoolExecutor(max_workers=min(len(items), max_workers)) as executor:
+        return list(executor.map(worker, items))
+
+
+def probe_version_argv(version_argv: tuple[str, ...], *, cwd: Path) -> tuple[str, bool]:
+    try:
+        result = subprocess.run(
+            version_argv,
+            cwd=cwd,
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=30,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return "unavailable", False
+    text = (result.stdout or result.stderr).strip().splitlines()
+    version = text[0][:256] if text else "unavailable"
+    return version, result.returncode == 0 and version != "unavailable"
+
+
+def git_source_identity(root: Path) -> tuple[str, str, bool]:
+    try:
+        commit_result = subprocess.run(
+            ("git", "rev-parse", "HEAD"),
+            cwd=root,
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=30,
+        )
+        status_result = subprocess.run(
+            ("git", "status", "--porcelain=v1", "--untracked-files=all"),
+            cwd=root,
+            capture_output=True,
+            text=False,
+            check=False,
+            timeout=30,
+        )
+        diff_result = subprocess.run(
+            ("git", "diff", "--binary", "--no-ext-diff", "HEAD", "--"),
+            cwd=root,
+            capture_output=True,
+            check=False,
+            timeout=30,
+        )
+        untracked_result = subprocess.run(
+            ("git", "ls-files", "-z", "--others", "--exclude-standard"),
+            cwd=root,
+            capture_output=True,
+            check=False,
+            timeout=30,
+        )
+    except (OSError, subprocess.TimeoutExpired) as error:
+        raise QualityBundleError("quality_commit_unavailable") from error
+    commit = commit_result.stdout.strip()
+    if commit_result.returncode != 0 or _COMMIT.fullmatch(commit) is None:
+        raise QualityBundleError("quality_commit_unavailable")
+    if status_result.returncode != 0 or diff_result.returncode != 0 or untracked_result.returncode:
+        raise QualityBundleError("quality_source_status_unavailable")
+    digest = hashlib.sha256()
+    digest.update(b"quality-source-v1\0")
+    digest.update(commit.lower().encode())
+    digest.update(b"\0tracked-diff\0")
+    digest.update(diff_result.stdout)
+    digest.update(b"\0untracked\0")
+    for raw_name in sorted(name for name in untracked_result.stdout.split(b"\0") if name):
+        name = os.fsdecode(raw_name)
+        relative = Path(name)
+        if relative.is_absolute() or ".." in relative.parts:
+            raise QualityBundleError("quality_source_inventory_invalid")
+        source_path = root / relative
+        try:
+            metadata = source_path.lstat()
+        except OSError as error:
+            raise QualityBundleError("quality_source_inventory_changed") from error
+        digest.update(raw_name)
+        digest.update(b"\0")
+        digest.update(str(stat.S_IMODE(metadata.st_mode)).encode())
+        digest.update(b"\0")
+        try:
+            if stat.S_ISREG(metadata.st_mode):
+                with source_path.open("rb") as source_file:
+                    for chunk in iter(lambda: source_file.read(1024 * 1024), b""):
+                        digest.update(chunk)
+            elif stat.S_ISLNK(metadata.st_mode):
+                digest.update(os.fsencode(os.readlink(source_path)))
+            else:
+                raise QualityBundleError("quality_source_inventory_invalid")
+        except OSError as error:
+            raise QualityBundleError("quality_source_inventory_changed") from error
+        digest.update(b"\0")
+    return commit.lower(), digest.hexdigest(), not bool(status_result.stdout)
 
 
 def atomic_write_json(path: Path, payload: object) -> None:
