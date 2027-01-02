@@ -122,9 +122,9 @@ def _validate_worktree_ownership(
     git: GitWorkspace,
     expected_path: Path,
     worktree: Worktree,
-) -> None:
+) -> str:
     try:
-        git.validate_ownership(expected_path, worktree)
+        return git.validate_ownership(expected_path, worktree)
     except GitWorkspaceError as exc:
         raise DeliveryError(str(exc)) from exc
 

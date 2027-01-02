@@ -42,6 +42,7 @@ PATH_SHAPE = re.compile(
     r")"
 )
 PANE_ID_SHAPE = re.compile(r"(?i)\b(?:w[\w.-]+:p[\w.-]+|pane[-:][\w.:-]+)\b")
+_SENTRY_DSN_SHAPE = re.compile(r"https://([^@/]+)@([^/]+)/(.+)")
 
 
 def sanitize(value: object, *, key: str = "") -> object:
@@ -160,6 +161,12 @@ class Observability:
         self.workflow = workflow
         self.environ = os.environ if environ is None else environ
         self.clock = clock
+        self._install_id: str | None = None
+
+    def _anonymous_install_id(self) -> str:
+        if self._install_id is None:
+            self._install_id = anonymous_install_id(self.root.parent)
+        return self._install_id
 
     def event(
         self,
@@ -237,10 +244,16 @@ class Observability:
             "workflow": sanitize(self.workflow),
         }
 
-    def _append(self, filename: str, payload: Mapping[str, object]) -> None:
+    def _append(
+        self,
+        filename: str,
+        payload: Mapping[str, object],
+        *,
+        already_sanitized: bool = True,
+    ) -> None:
         try:
             self.root.mkdir(parents=True, exist_ok=True)
-            serialized = _serialize(payload)
+            serialized = _serialize(payload, already_sanitized=already_sanitized)
             if serialized is None:
                 return
             with (self.root / filename).open("a", encoding="utf-8") as handle:
@@ -261,13 +274,13 @@ class Observability:
             dsn: object = self.environ.get("SENTRY_DSN", "")
             if not isinstance(dsn, str):
                 return
-            match = re.fullmatch(r"https://([^@/]+)@([^/]+)/(.+)", dsn)
+            match = _SENTRY_DSN_SHAPE.fullmatch(dsn)
             if match is None:
                 return
             public_key, host, project_id = match.groups()
             envelope = {
                 **payload,
-                "install_id": anonymous_install_id(self.root.parent),
+                "install_id": self._anonymous_install_id(),
                 "level": "error",
                 "platform": "python",
                 "release": self.environ.get("HERDR_RELEASE", "development"),
@@ -290,7 +303,7 @@ class Observability:
             if not isinstance(api_key, str) or not api_key or host is None:
                 return
             properties: dict[str, object] = {
-                "distinct_id": anonymous_install_id(self.root.parent),
+                "distinct_id": self._anonymous_install_id(),
                 "workflow": self.workflow,
             }
             fields = payload.get("fields")

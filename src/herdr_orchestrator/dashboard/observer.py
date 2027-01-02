@@ -44,14 +44,16 @@ class SqliteObserver:
         self.workflow = workflow
 
     def observe(self) -> QueueObservation:
+        return self.observe_recent(receipt_limit=None)
+
+    def observe_recent(self, *, receipt_limit: int | None = 100) -> QueueObservation:
         connection = sqlite3.connect(
             f"{self.path.resolve().as_uri()}?mode=ro",
             uri=True,
             timeout=5,
         )
-        connection.row_factory = sqlite3.Row
         try:
-            jobs = connection.execute(
+            job_rows = connection.execute(
                 """
                 SELECT id, title, harness, dedupe_key, placement, state, attempts,
                        max_attempts, available_at, lease_until, agent_name, error_code,
@@ -63,28 +65,94 @@ class SqliteObserver:
                 """,
                 (self.workflow,),
             ).fetchall()
-            receipts = connection.execute(
-                """
-                SELECT receipts.id, receipts.job_id, receipts.attempt, receipts.state,
-                       receipts.agent_name, receipts.agent_state, receipts.member_reused,
-                       receipts.pane_id, receipts.error_code, receipts.placement,
-                       receipts.execution_path, receipts.herdr_workspace_id,
-                       receipts.agent_settled, receipts.task_verified,
-                       receipts.correlation_id, receipts.observed_at
-                FROM receipts
-                JOIN jobs ON jobs.id = receipts.job_id
-                WHERE jobs.workflow = ?
-                  AND receipts.is_stale = 0
-                ORDER BY receipts.observed_at, receipts.id
-                """,
-                (self.workflow,),
-            ).fetchall()
+            receipt_rows = self._query_receipts(connection, receipt_limit)
         finally:
             connection.close()
-        return QueueObservation(
-            tuple(dict(row) for row in jobs),
-            tuple(dict(row) for row in receipts),
+        jobs = tuple(
+            {
+                "id": row[0],
+                "title": row[1],
+                "harness": row[2],
+                "dedupe_key": row[3],
+                "placement": row[4],
+                "state": row[5],
+                "attempts": row[6],
+                "max_attempts": row[7],
+                "available_at": row[8],
+                "lease_until": row[9],
+                "agent_name": row[10],
+                "error_code": row[11],
+                "execution_path": row[12],
+                "herdr_workspace_id": row[13],
+                "receipt_kind": row[14],
+                "agent_settled": row[15],
+                "task_verified": row[16],
+                "error_summary": row[17],
+                "correlation_id": row[18],
+                "created_at": row[19],
+                "updated_at": row[20],
+            }
+            for row in job_rows
         )
+        receipts = tuple(
+            {
+                "id": row[0],
+                "job_id": row[1],
+                "attempt": row[2],
+                "state": row[3],
+                "agent_name": row[4],
+                "agent_state": row[5],
+                "member_reused": row[6],
+                "pane_id": row[7],
+                "error_code": row[8],
+                "placement": row[9],
+                "execution_path": row[10],
+                "herdr_workspace_id": row[11],
+                "agent_settled": row[12],
+                "task_verified": row[13],
+                "correlation_id": row[14],
+                "observed_at": row[15],
+            }
+            for row in receipt_rows
+        )
+        return QueueObservation(jobs, receipts)
+
+    def _query_receipts(
+        self,
+        connection: sqlite3.Connection,
+        receipt_limit: int | None,
+    ) -> list[tuple[Any, ...]]:
+        base_select = """
+            SELECT receipts.id, receipts.job_id, receipts.attempt, receipts.state,
+                   receipts.agent_name, receipts.agent_state, receipts.member_reused,
+                   receipts.pane_id, receipts.error_code, receipts.placement,
+                   receipts.execution_path, receipts.herdr_workspace_id,
+                   receipts.agent_settled, receipts.task_verified,
+                   receipts.correlation_id, receipts.observed_at
+            FROM receipts
+            JOIN jobs ON jobs.id = receipts.job_id
+            WHERE jobs.workflow = ?
+              AND receipts.is_stale = 0
+        """
+        if receipt_limit is None:
+            return connection.execute(
+                base_select + " ORDER BY receipts.observed_at, receipts.id",
+                (self.workflow,),
+            ).fetchall()
+        rows = connection.execute(
+            base_select + " ORDER BY receipts.observed_at DESC, receipts.id DESC LIMIT ?",
+            (self.workflow, receipt_limit + 1),
+        ).fetchall()
+        if len(rows) > receipt_limit and rows[receipt_limit - 1][15] == rows[receipt_limit][15]:
+            boundary_at = rows[receipt_limit - 1][15]
+            return connection.execute(
+                base_select
+                + " AND receipts.observed_at >= ? ORDER BY receipts.observed_at, receipts.id",
+                (self.workflow, boundary_at),
+            ).fetchall()
+        rows = rows[:receipt_limit]
+        rows.reverse()
+        return rows
 
 
 class HerdrObserver:

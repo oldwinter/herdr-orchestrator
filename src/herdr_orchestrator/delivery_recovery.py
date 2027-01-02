@@ -148,13 +148,12 @@ class DeliveryRecoveryMixin:
             expected_branch,
             base_commit,
         )
-        _validate_worktree_ownership(
+        commit = _validate_worktree_ownership(
             git,
             self._run_root / "worktrees" / "integration",
             integration,
         )
         _validate_worktree_clean(git, integration.path)
-        commit = git.head(integration)
         if commit != result.integration_commit:
             raise DeliveryError("delivery_result_integration_commit_mismatch")
         self._revalidate_result_prerequisites(result)
@@ -249,9 +248,9 @@ class DeliveryRecoveryMixin:
             result.integration_branch,
             base_commit,
         )
-        _validate_worktree_ownership(git, integration.path, integration)
+        integration_head = _validate_worktree_ownership(git, integration.path, integration)
         _validate_worktree_clean(git, integration.path)
-        if git.head(integration) != result.integration_commit:
+        if integration_head != result.integration_commit:
             raise DeliveryError("delivery_recovery_conflict:git.integration")
         journal = self._require_journal()
         for ticket in plan.tickets:
@@ -568,10 +567,11 @@ class DeliveryRecoveryMixin:
         )
         integration_head: str | None = None
         if integration_path.exists():
-            _validate_worktree_ownership(git, integration_path, integration)
+            integration_head = _validate_worktree_ownership(git, integration_path, integration)
             _validate_worktree_clean(git, integration_path)
-            integration_head = git.head(integration)
-            if not git.is_ancestor(integration_path, base_commit, integration_head):
+            if integration_head != base_commit and not git.is_ancestor(
+                integration_path, base_commit, integration_head
+            ):
                 raise DeliveryError("delivery_recovery_conflict:git.worktree.create")
         receipts: dict[str, TicketReceipt] = {}
         for ticket in plan.tickets:
@@ -586,7 +586,7 @@ class DeliveryRecoveryMixin:
             )
             if not worktree_path.exists():
                 raise DeliveryError("delivery_recovery_conflict:receipt.ticket.accept")
-            _validate_worktree_ownership(git, worktree_path, ticket_worktree)
+            ticket_head = _validate_worktree_ownership(git, worktree_path, ticket_worktree)
             _validate_worktree_clean(git, worktree_path)
             for harness in self.worker_harnesses:
                 self._preflight_legacy_agent(
@@ -595,7 +595,7 @@ class DeliveryRecoveryMixin:
                     f"impl-{ticket.ticket_id}",
                 )
             if not receipt_path.is_file():
-                if git.head(ticket_worktree) != base_commit:
+                if ticket_head != base_commit:
                     raise DeliveryError("delivery_recovery_conflict:receipt.ticket.accept")
                 continue
             try:
@@ -603,7 +603,7 @@ class DeliveryRecoveryMixin:
             except DeliveryArtifactError as exc:
                 raise DeliveryError("delivery_recovery_conflict:receipt.ticket.accept") from exc
             if (
-                git.head(ticket_worktree) != receipt.commit
+                ticket_head != receipt.commit
                 or not git.is_ancestor(worktree_path, base_commit, receipt.commit)
                 or integration_head is None
             ):
@@ -721,19 +721,19 @@ class DeliveryRecoveryMixin:
             kind="integration",
             base_commit=base_commit,
         )
-        _validate_worktree_ownership(
+        integration_head = _validate_worktree_ownership(
             git,
             self._run_root / "worktrees" / "integration",
             integration,
         )
         _validate_worktree_clean(git, integration.path)
-        if not _git_succeeds(
+        if integration_head != base_commit and not _git_succeeds(
             git,
             integration.path,
             "merge-base",
             "--is-ancestor",
             base_commit,
-            git.head(integration),
+            integration_head,
         ):
             raise DeliveryError("delivery_integration_base_mismatch")
         completed = self._recover_integrated_tickets(git, plan, integration)
@@ -947,13 +947,17 @@ class DeliveryRecoveryMixin:
                 if not isinstance(confirmed_commit, str):
                     return _effect_conflict()
                 parents = git.parents(integration.path, confirmed_commit)
+                integration_head = git.head(integration)
                 if (
                     set(parents) != {parent, result.receipt.commit}
                     or len(parents) != 2
-                    or not git.is_ancestor(
-                        integration.path,
-                        confirmed_commit,
-                        git.head(integration),
+                    or (
+                        confirmed_commit != integration_head
+                        and not git.is_ancestor(
+                            integration.path,
+                            confirmed_commit,
+                            integration_head,
+                        )
                     )
                 ):
                     return _effect_conflict()
@@ -1121,13 +1125,13 @@ class DeliveryRecoveryMixin:
                 ticket_branch,
                 ticket_base,
             )
-            _validate_worktree_ownership(
+            worktree_head = _validate_worktree_ownership(
                 git,
                 worktree.path,
                 worktree,
             )
             _validate_worktree_clean(git, worktree.path)
-            if git.head(worktree) != receipt.commit:
+            if worktree_head != receipt.commit:
                 raise DeliveryError(f"ticket_receipt_commit_mismatch: {ticket.ticket_id}")
             if not git.is_ancestor(worktree.path, ticket_base, receipt.commit):
                 raise DeliveryError(f"ticket_commit_diverged: {ticket.ticket_id}")

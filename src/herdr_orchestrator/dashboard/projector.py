@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import heapq
 import time
 from collections import Counter
 from collections.abc import Callable, Mapping
@@ -30,7 +31,11 @@ class RuntimeProjector:
         self.clock = clock
 
     def snapshot(self) -> dict[str, object]:
-        queue = self.queue_observer.observe()
+        observe_recent = getattr(self.queue_observer, "observe_recent", None)
+        if callable(observe_recent):
+            queue = observe_recent(receipt_limit=100)
+        else:
+            queue = self.queue_observer.observe()
         herdr = self.herdr_observer.observe()
         generated_at = self.clock()
         agents_by_name = {
@@ -75,7 +80,7 @@ class RuntimeProjector:
         generated_at: float,
     ) -> dict[str, object]:
         agent_name = row.get("agent_name")
-        agent = agents_by_name.get(agent_name) if isinstance(agent_name, str) else None
+        agent = agents_by_name.get(agent_name) if type(agent_name) is str else None
         runtime = dict(agent) if agent is not None else None
         state = str(row["state"])
         drift: list[str] = []
@@ -97,10 +102,11 @@ class RuntimeProjector:
             and runtime.get("agent_status") == "working"
         ):
             drift.append("terminal_job_agent_working")
+        herdr_workspace_id = row.get("herdr_workspace_id")
         if (
-            row.get("herdr_workspace_id")
+            herdr_workspace_id
             and runtime is not None
-            and row["herdr_workspace_id"] != runtime.get("workspace_id")
+            and herdr_workspace_id != runtime.get("workspace_id")
         ):
             drift.append("workspace_mismatch")
         if (
@@ -128,7 +134,7 @@ class RuntimeProjector:
             "task_verified": _nullable_bool(row.get("task_verified")),
             "receipt_kind": row.get("receipt_kind"),
             "execution_path": row.get("execution_path"),
-            "herdr_workspace_id": row.get("herdr_workspace_id"),
+            "herdr_workspace_id": herdr_workspace_id,
             "created_at": _number(row["created_at"]),
             "updated_at": _number(row["updated_at"]),
             "runtime": runtime,
@@ -368,56 +374,76 @@ def _timeline(
     jobs: list[dict[str, object]],
 ) -> list[dict[str, object]]:
     jobs_by_id = {_integer(job["id"]): job for job in jobs}
-    events: list[dict[str, object]] = []
-    for job in jobs:
-        events.append(
-            {
-                "id": f"job:{job['id']}:created",
-                "type": "enqueued",
-                "at": job["created_at"],
-                "job_id": job["id"],
-                "title": job["title"],
-                "state": "pending",
-                "attempt": 0,
-                "agent_state": None,
-                "error_code": None,
-                "detail": f"{job['harness']} · {job.get('placement') or 'auto'}",
-            }
-        )
+    candidates: list[tuple[float, str, bool, Mapping[str, object], Mapping[str, object]]] = [
+        (_number(job["created_at"]), f"job:{job['id']}:created", False, job, job) for job in jobs
+    ]
     for receipt in queue.receipts:
         job_id = _integer(receipt["job_id"])
         matching_job = jobs_by_id.get(job_id)
         if matching_job is None:
             continue
-        events.append(
-            {
-                "id": f"receipt:{receipt['id']}",
-                "type": "receipt",
-                "at": _number(receipt["observed_at"]),
-                "job_id": job_id,
-                "title": matching_job["title"],
-                "state": receipt["state"],
-                "attempt": _integer(receipt["attempt"]),
-                "agent_state": receipt["agent_state"],
-                "error_code": receipt["error_code"],
-                "correlation_id": receipt.get("correlation_id"),
-                "detail": (
-                    f"{receipt['agent_name']} · "
-                    f"{receipt.get('placement') or matching_job.get('placement') or 'tab'}"
-                ),
-            }
+        candidates.append(
+            (
+                _number(receipt["observed_at"]),
+                f"receipt:{receipt['id']}",
+                True,
+                receipt,
+                matching_job,
+            )
         )
-    events.sort(key=lambda event: (_number(event["at"]), str(event["id"])), reverse=True)
-    return events[:100]
+    top = heapq.nlargest(100, candidates, key=lambda item: (item[0], item[1]))
+    events: list[dict[str, object]] = []
+    for at, event_id, is_receipt, row, job_entry in top:
+        if not is_receipt:
+            events.append(
+                {
+                    "id": event_id,
+                    "type": "enqueued",
+                    "at": row["created_at"],
+                    "job_id": row["id"],
+                    "title": row["title"],
+                    "state": "pending",
+                    "attempt": 0,
+                    "agent_state": None,
+                    "error_code": None,
+                    "detail": f"{row['harness']} · {row.get('placement') or 'auto'}",
+                }
+            )
+        else:
+            events.append(
+                {
+                    "id": event_id,
+                    "type": "receipt",
+                    "at": at,
+                    "job_id": job_entry["id"],
+                    "title": job_entry["title"],
+                    "state": row["state"],
+                    "attempt": _integer(row["attempt"]),
+                    "agent_state": row["agent_state"],
+                    "error_code": row["error_code"],
+                    "correlation_id": row.get("correlation_id"),
+                    "detail": (
+                        f"{row['agent_name']} · "
+                        f"{row.get('placement') or job_entry.get('placement') or 'tab'}"
+                    ),
+                }
+            )
+    return events
 
 
 def _integer(value: object) -> int:
+    if type(value) is int:
+        return value
     if isinstance(value, bool) or not isinstance(value, (int, str)):
         raise ValueError("dashboard_integer_invalid")
     return int(value)
 
 
 def _number(value: object) -> float:
+    if type(value) is float:
+        return value
+    if type(value) is int:
+        return float(value)
     if isinstance(value, bool) or not isinstance(value, (int, float, str)):
         raise ValueError("dashboard_number_invalid")
     return float(value)

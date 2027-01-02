@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import re
+import stat
 import subprocess
+import threading
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Protocol
@@ -9,6 +11,9 @@ from typing import Protocol
 from herdr_orchestrator.delivery_protocol import DeliveryArtifactError, validate_artifact_path
 
 BRANCH = re.compile(r"[A-Za-z0-9._/-]{1,200}\Z")
+_REPO_COMMON_CACHE_LIMIT = 128
+_REPO_COMMON_CACHE: dict[tuple[Path, int, int, int, int], Path] = {}
+_REPO_COMMON_LOCK = threading.Lock()
 
 
 class GitWorkspaceError(RuntimeError):
@@ -92,10 +97,15 @@ class GitWorkspace:
 
     def validate_commit(self, worktree: Worktree) -> str:
         _validate_worktree_path(worktree.path, self.runtime_root)
-        status = self._git(worktree.path, "status", "--porcelain").stdout
-        if status.strip():
-            raise GitWorkspaceError(f"worktree_dirty: {worktree.path}")
-        commit = self._git(worktree.path, "rev-parse", "HEAD").stdout.strip()
+        status = self._git(worktree.path, "status", "--porcelain=v2", "--branch").stdout
+        commit = ""
+        for line in status.splitlines():
+            if line.startswith("# branch.oid "):
+                commit = line.removeprefix("# branch.oid ").strip()
+            elif not line.startswith("#") and line.strip():
+                raise GitWorkspaceError(f"worktree_dirty: {worktree.path}")
+        if not commit or commit == "(initial)":
+            raise GitWorkspaceError("git_command_failed: rev-parse HEAD")
         if commit == worktree.base_commit:
             raise GitWorkspaceError(f"worktree_commit_missing: {worktree.branch}")
         if (
@@ -140,11 +150,10 @@ class GitWorkspace:
         if not path.exists():
             return None
         worktree = Worktree(path, branch, base_commit)
-        self.validate_ownership(path, worktree)
-        head = self.head(worktree)
+        head = self._validate_ownership_and_head(path, worktree)
         if require_base_head and head != base_commit:
             raise GitWorkspaceError("delivery_worktree_create_conflict")
-        if not self.is_ancestor(path, base_commit, head):
+        if head != base_commit and not self.is_ancestor(path, base_commit, head):
             raise GitWorkspaceError("delivery_worktree_base_conflict")
         return worktree
 
@@ -221,7 +230,10 @@ class GitWorkspace:
             raise GitWorkspaceError("delivery_git_query_failed")
         return process.stdout.strip()
 
-    def validate_ownership(self, expected_path: Path, worktree: Worktree) -> None:
+    def validate_ownership(self, expected_path: Path, worktree: Worktree) -> str:
+        return self._validate_ownership_and_head(expected_path, worktree)
+
+    def _validate_ownership_and_head(self, expected_path: Path, worktree: Worktree) -> str:
         try:
             expected = _safe_absolute(expected_path)
             actual = _safe_absolute(worktree.path)
@@ -229,20 +241,70 @@ class GitWorkspace:
             _validate_worktree_path(actual, self.runtime_root)
         except GitWorkspaceError as exc:
             raise GitWorkspaceError("delivery_worktree_ownership_invalid") from exc
-        if actual != expected or not expected.is_dir():
+        if (
+            actual != expected
+            or not expected.is_dir()
+            or not BRANCH.fullmatch(worktree.branch)
+            or ".." in worktree.branch
+        ):
             raise GitWorkspaceError("delivery_worktree_ownership_invalid")
-        repository_common = self._git_path(self.repository, "rev-parse", "--git-common-dir")
-        worktree_common = self._git_path(expected, "rev-parse", "--git-common-dir")
-        worktree_root = Path(self.output(expected, "rev-parse", "--show-toplevel")).resolve()
-        branch = self.output(expected, "branch", "--show-current")
+        repository_common = self._repository_common_dir()
+        process = self._git(
+            expected,
+            "rev-parse",
+            "--git-common-dir",
+            "--show-toplevel",
+            "HEAD",
+            f"refs/heads/{worktree.branch}",
+            "--symbolic-full-name",
+            "HEAD",
+            check=False,
+        )
+        if process.returncode != 0:
+            raise GitWorkspaceError("delivery_worktree_ownership_invalid")
+        lines = process.stdout.splitlines()
+        if len(lines) != 5:
+            raise GitWorkspaceError("delivery_worktree_ownership_invalid")
+        worktree_common = (expected / Path(lines[0])).resolve()
+        worktree_root = Path(lines[1]).resolve()
+        head_sha, branch_sha, symbolic_head = lines[2], lines[3], lines[4]
         if (
             worktree_common != repository_common
             or worktree_root != expected
-            or branch != worktree.branch
-            or self.output(self.repository, "rev-parse", worktree.branch)
-            != self.output(expected, "rev-parse", "HEAD")
+            or symbolic_head != f"refs/heads/{worktree.branch}"
+            or not head_sha
+            or head_sha != branch_sha
         ):
             raise GitWorkspaceError("delivery_worktree_ownership_invalid")
+        return head_sha
+
+    def _repository_common_dir(self) -> Path:
+        cache_key: tuple[Path, int, int, int, int] | None = None
+        if self.runner is _subprocess_git_runner:
+            try:
+                metadata = (self.repository / ".git").lstat()
+            except OSError:
+                metadata = None
+            if metadata is not None:
+                is_dir = stat.S_ISDIR(metadata.st_mode)
+                cache_key = (
+                    self.repository,
+                    metadata.st_dev,
+                    metadata.st_ino,
+                    0 if is_dir else metadata.st_mtime_ns,
+                    0 if is_dir else metadata.st_size,
+                )
+                with _REPO_COMMON_LOCK:
+                    cached = _REPO_COMMON_CACHE.get(cache_key)
+                if cached is not None:
+                    return cached
+        common_dir = self._git_path(self.repository, "rev-parse", "--git-common-dir")
+        if cache_key is not None:
+            with _REPO_COMMON_LOCK:
+                if len(_REPO_COMMON_CACHE) >= _REPO_COMMON_CACHE_LIMIT:
+                    _REPO_COMMON_CACHE.clear()
+                _REPO_COMMON_CACHE[cache_key] = common_dir
+        return common_dir
 
     def _git_path(self, cwd: Path, *args: str) -> Path:
         return (cwd / Path(self.output(cwd, *args))).resolve()

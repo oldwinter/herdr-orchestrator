@@ -359,22 +359,23 @@ class HarnessHealth:
                 and record.harness not in effective_static_reasons
                 and (force_refresh or record.refresh_due(now))
             )
-            if deadline is None:
-                for harness in due:
-                    self._refresh(harness, active_probe, timeout_seconds, force=force_refresh)
-            else:
-                self._refresh_concurrently(
-                    due,
-                    active_probe,
-                    timeout_seconds,
-                    deadline,
-                    force=force_refresh,
+            if due:
+                if deadline is None:
+                    for harness in due:
+                        self._refresh(harness, active_probe, timeout_seconds, force=force_refresh)
+                else:
+                    self._refresh_concurrently(
+                        due,
+                        active_probe,
+                        timeout_seconds,
+                        deadline,
+                        force=force_refresh,
+                    )
+                now = self._now()
+                records = self._apply_static_reasons(
+                    self._records(values, now),
+                    effective_static_reasons,
                 )
-            now = self._now()
-            records = self._apply_static_reasons(
-                self._records(values, now),
-                effective_static_reasons,
-            )
         return EligibilitySnapshot(self.workflow_name, self.workspace, now, records)
 
     def require(
@@ -414,16 +415,32 @@ class HarnessHealth:
         return record
 
     def static_reasons(self, harnesses: Iterable[Harness]) -> dict[Harness, str]:
-        return {
-            harness: reason
-            for harness in _unique_harnesses(harnesses)
-            if (reason := self.static_reason(harness)) is not None
-        }
+        values = _unique_harnesses(harnesses)
+        if not values or self.environment is None:
+            return {}
+        shared_reason = self._shared_static_reason()
+        if shared_reason is not None:
+            return dict.fromkeys(values, shared_reason)
+        profiles_by_harness = {item.harness: item for item in self.workflow.profiles}
+        reasons: dict[Harness, str] = {}
+        for harness in values:
+            reason = self._harness_static_reason(harness, profiles_by_harness)
+            if reason is not None:
+                reasons[harness] = reason
+        return reasons
 
     def static_reason(self, harness: Harness) -> str | None:
-        environment = self.environment
-        if environment is None:
+        if self.environment is None:
             return None
+        shared_reason = self._shared_static_reason()
+        if shared_reason is not None:
+            return shared_reason
+        profiles_by_harness = {item.harness: item for item in self.workflow.profiles}
+        return self._harness_static_reason(harness, profiles_by_harness)
+
+    def _shared_static_reason(self) -> str | None:
+        environment = self.environment
+        assert environment is not None
 
         def value(key: str) -> str:
             raw = environment.get(key, "")
@@ -440,16 +457,24 @@ class HarnessHealth:
         try:
             if self.executable_finder("herdr") is None:
                 return "herdr_unavailable"
+        except Exception:
+            return "harness_unavailable"
+        return None
+
+    def _harness_static_reason(
+        self,
+        harness: Harness,
+        profiles_by_harness: Mapping[Harness, object],
+    ) -> str | None:
+        try:
             if self.executable_finder(harness.value) is None:
                 return "harness_unavailable"
         except Exception:
             return "harness_unavailable"
-        profile = next(
-            (item for item in self.workflow.profiles if item.harness is harness),
-            None,
-        )
+        profile = profiles_by_harness.get(harness)
+        context_file = getattr(profile, "context_file", None)
         try:
-            if profile is None or not profile.context_file.is_file():
+            if context_file is None or not context_file.is_file():
                 return "profile_unavailable"
         except OSError:
             return "profile_unavailable"

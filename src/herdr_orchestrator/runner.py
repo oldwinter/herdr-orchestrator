@@ -279,7 +279,7 @@ class Coordinator:
         if self.drift_guard is not None:
             allowed_job_ids, self._drift_deferred = self.drift_guard.filter_jobs(
                 self.config,
-                self.store.jobs(
+                self.store.pending_placed_jobs(
                     self.config.name, workspace=self._workspace_key, include_legacy=True
                 ),
                 deadline=dispatch_deadline,
@@ -526,14 +526,13 @@ class Coordinator:
             self._workspace_key,
         ).constraints()
         selected_pending = {
-            row["id"]
-            for row in self.store.jobs(
+            job_id
+            for job_id, _ in self.store.pending_jobs_for_harnesses(
                 self.config.name,
+                self.worker_harnesses,
                 workspace=self._workspace_key,
                 include_legacy=True,
             )
-            if row["state"] == "pending"
-            and row["harness"] in {h.value for h in self.worker_harnesses}
         }
         deferred = {row["job_id"] for row in [*constraints, *self._drift_deferred]}
         if not selected_pending or not selected_pending <= deferred:
@@ -909,26 +908,26 @@ class Coordinator:
         return self.health.static_reason(harness) is None
 
     def _deferred_jobs(self, snapshot: EligibilitySnapshot) -> list[dict[str, object]]:
-        records = {record.harness: record for record in snapshot.records}
-        deferred: list[dict[str, object]] = []
-        for job in self.store.jobs(
-            self.config.name,
-            workspace=self._workspace_key,
-            include_legacy=True,
-        ):
-            if job["state"] != JobState.PENDING.value:
-                continue
-            harness = Harness(str(job["harness"]))
-            record = records.get(harness)
-            if record is not None and not record.eligible_at(snapshot.evaluated_at):
-                deferred.append(
-                    {
-                        "job_id": _integer(job["id"]),
-                        "harness": harness.value,
-                        "reason": record.reason,
-                    }
-                )
-        return deferred
+        ineligible = {
+            record.harness: record.reason
+            for record in snapshot.records
+            if not record.eligible_at(snapshot.evaluated_at)
+        }
+        if not ineligible:
+            return []
+        return [
+            {
+                "job_id": job_id,
+                "harness": harness.value,
+                "reason": ineligible[harness],
+            }
+            for job_id, harness in self.store.pending_jobs_for_harnesses(
+                self.config.name,
+                ineligible,
+                workspace=self._workspace_key,
+                include_legacy=True,
+            )
+        ]
 
     def _dispatch_job(
         self,
@@ -1107,15 +1106,11 @@ class Coordinator:
                     worker.replicas,
                     placement,
                 )
-        for row in self.store.jobs(
+        for job_id, harness in self.store.worktree_job_harnesses(
             self.config.name,
             workspace=self._workspace_key,
             include_legacy=True,
         ):
-            if row["placement"] != PlacementTarget.WORKTREE.value:
-                continue
-            job_id = _integer(row["id"])
-            harness = Harness(str(row["harness"]))
             names[f"{harness.value}:worktree:{job_id}"] = (
                 worktree_agent_name(self.config.name, harness, job_id),
             )
@@ -1133,6 +1128,7 @@ class Coordinator:
                 health_snapshot=health_snapshot,
             )
         )
+        static_assignments: list[tuple[int, PlacementTarget]] = []
         for row in self.store.unplaced_jobs(
             self.config.name,
             allowed_harnesses=self.worker_harnesses,
@@ -1143,22 +1139,30 @@ class Coordinator:
             harness = Harness(str(row["harness"]))
             if self.health is not None and harness not in eligible:
                 continue
+            job_id = _integer(row["id"])
             placement = self._static_placement(
                 str(row["title"]),
                 str(row["prompt"]),
                 harness,
                 None,
             )
-            if placement is None:
-                placement = self._select_topology(
-                    _integer(row["id"]),
-                    str(row["title"]),
-                    str(row["prompt"]),
-                    str(row["dedupe_key"]),
-                    dispatch_deadline,
-                    health_snapshot=health_snapshot,
-                )
-            self.store.set_placement(_integer(row["id"]), placement)
+            if placement is not None:
+                static_assignments.append((job_id, placement))
+                continue
+            if static_assignments:
+                self.store.set_placements(static_assignments)
+                static_assignments.clear()
+            placement = self._select_topology(
+                job_id,
+                str(row["title"]),
+                str(row["prompt"]),
+                str(row["dedupe_key"]),
+                dispatch_deadline,
+                health_snapshot=health_snapshot,
+            )
+            self.store.set_placement(job_id, placement)
+        if static_assignments:
+            self.store.set_placements(static_assignments)
 
     def _static_placement(
         self,

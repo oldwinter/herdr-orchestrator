@@ -1857,6 +1857,42 @@ class StoreTests(unittest.TestCase):
                 SCHEMA_VERSION,
             )
 
+    def test_claim_keyset_pagination_skips_saturated_harnesses(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            store = Store(Path(temporary) / "state.db")
+            store.initialize()
+            for index in range(40):
+                store.enqueue(_job(f"codex-{index}", Harness.CODEX))
+            store.enqueue(_job("droid-last", Harness.DROID))
+
+            claimed = store.claim(
+                "example",
+                limit=2,
+                lease_seconds=60,
+                slot_limits={"codex": 1, "droid": 1},
+            )
+
+        self.assertEqual([job.dedupe_key for job in claimed], ["codex-0", "droid-last"])
+
+    def test_set_placements_is_atomic_on_unassignable_job(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            store = Store(Path(temporary) / "state.db")
+            store.initialize()
+            first_id, _ = store.enqueue(replace(_job("first"), placement=None))
+            second_id, _ = store.enqueue(replace(_job("second"), placement=PlacementTarget.TAB))
+
+            with self.assertRaisesRegex(StoreError, "job_placement_not_assignable"):
+                store.set_placements(
+                    (
+                        (first_id, PlacementTarget.PANE),
+                        (second_id, PlacementTarget.PANE),
+                    )
+                )
+
+            jobs = {row["id"]: row for row in store.jobs("example")}
+            self.assertIsNone(jobs[first_id]["placement"])
+            self.assertEqual(jobs[second_id]["placement"], "tab")
+
 
 def _job(
     dedupe_key: str,

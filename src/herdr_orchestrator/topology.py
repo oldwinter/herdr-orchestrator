@@ -44,6 +44,24 @@ PLACEMENT_KEYS = ("placement", "rationale")
 TOPOLOGY_OUTPUT_MAX_BYTES = 32 * 1024 * 1024
 
 
+def _compile_signal_group(
+    signals: tuple[str, ...],
+) -> tuple[tuple[str, ...], re.Pattern[str] | None]:
+    non_ascii = tuple(signal for signal in signals if not signal.isascii())
+    ascii_signals = tuple(signal for signal in signals if signal.isascii())
+    pattern = (
+        re.compile("|".join(rf"(?<!\w){re.escape(signal)}" for signal in ascii_signals))
+        if ascii_signals
+        else None
+    )
+    return non_ascii, pattern
+
+
+_HARD_READ_ONLY_GROUP = _compile_signal_group(HARD_READ_ONLY_SIGNALS)
+_WRITE_GROUP = _compile_signal_group(WRITE_SIGNALS)
+_READ_GROUP = _compile_signal_group(READ_SIGNALS)
+
+
 class TopologyDecisionError(ValueError):
     pass
 
@@ -68,11 +86,11 @@ def static_placement(
         return _validate_worktree(PlacementTarget(mode.value), supports_worktree)
 
     content = f"{title}\n{prompt}".casefold()
-    if any(_contains_signal(content, signal) for signal in HARD_READ_ONLY_SIGNALS):
+    if _matches_signal_group(content, _HARD_READ_ONLY_GROUP):
         return PlacementTarget.PANE
-    if any(_contains_signal(content, signal) for signal in WRITE_SIGNALS):
+    if _matches_signal_group(content, _WRITE_GROUP):
         return PlacementTarget.WORKTREE if supports_worktree else PlacementTarget.TAB
-    if any(_contains_signal(content, signal) for signal in READ_SIGNALS):
+    if _matches_signal_group(content, _READ_GROUP):
         return PlacementTarget.PANE
     return None
 
@@ -192,10 +210,14 @@ def _validate_worktree(
     return target
 
 
-def _contains_signal(content: str, signal: str) -> bool:
-    if not signal.isascii():
-        return signal in content
-    return re.search(rf"(?<!\w){re.escape(signal)}", content) is not None
+def _matches_signal_group(
+    content: str,
+    group: tuple[tuple[str, ...], re.Pattern[str] | None],
+) -> bool:
+    non_ascii, ascii_pattern = group
+    if any(signal in content for signal in non_ascii):
+        return True
+    return ascii_pattern is not None and ascii_pattern.search(content) is not None
 
 
 def _reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
@@ -208,7 +230,6 @@ def _reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
 
 
 def _read_controller_output(path: Path) -> str:
-    _validate_output_path(path)
     nofollow = getattr(os, "O_NOFOLLOW", 0)
     try:
         with _open_controller_output(path, nofollow) as stream:

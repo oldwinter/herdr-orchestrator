@@ -1974,6 +1974,55 @@ class DashboardTests(unittest.TestCase):
             "a valid scroll-owned column must win over stale navigation focus",
         )
 
+    def test_sqlite_observer_observe_recent_preserves_exact_timestamp_tie_breaking(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            db_path = Path(temporary) / "state.db"
+            store = Store(db_path)
+            store.initialize()
+            job_id, _ = store.enqueue(
+                NewJob(
+                    workflow="example",
+                    title="Tie job",
+                    harness=Harness.CODEX,
+                    prompt="Check receipt tie ordering",
+                    dedupe_key="tie-job",
+                    max_attempts=2,
+                )
+            )
+            with closing(sqlite3.connect(db_path)) as connection, connection:
+                connection.executemany(
+                    """
+                    INSERT INTO receipts(
+                        job_id, attempt, state, agent_name, agent_state, member_reused,
+                        pane_id, placement, agent_settled, task_verified,
+                        completion_policy, verification_class, is_stale, observed_at
+                    ) VALUES (?, ?, 'succeeded', 'ho-codex', 'done', 1, 'w1:p1', 'tab',
+                              1, 1, 'legacy-unverified', 'unverified', 0, ?)
+                    """,
+                    [(job_id, idx, 1000.0) for idx in range(1, 111)],
+                )
+
+            observer = SqliteObserver(db_path, "example")
+            full_obs = observer.observe()
+            recent_obs = observer.observe_recent(receipt_limit=100)
+            herdr = FakeHerdrObserver(HerdrObservation("ok", None, (), (), (), (), ()))
+            full_timeline = RuntimeProjector(
+                "example",
+                FakeQueueObserver(full_obs),
+                herdr,
+                clock=lambda: 2000.0,
+            ).snapshot()["timeline"]
+            recent_timeline = RuntimeProjector(
+                "example",
+                observer,
+                herdr,
+                clock=lambda: 2000.0,
+            ).snapshot()["timeline"]
+
+        self.assertEqual(len(full_obs.receipts), 110)
+        self.assertEqual(len(recent_obs.receipts), 110)
+        self.assertEqual(recent_timeline, full_timeline)
+
 
 def _job_row(
     job_id: int,

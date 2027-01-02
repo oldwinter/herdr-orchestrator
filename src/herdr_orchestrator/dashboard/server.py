@@ -23,6 +23,7 @@ ASSET_TYPES = {
     ".html": "text/html; charset=utf-8",
     ".js": "text/javascript; charset=utf-8",
 }
+_ASSET_CACHE: dict[str, bytes] = {}
 DEFAULT_SSE_CONNECTION_LIMIT = 16
 
 _STATE_DB_REQUIRED_COLUMNS = {
@@ -82,6 +83,10 @@ class SnapshotFeed:
         self._condition = threading.Condition()
         self._event_id = 0
         self._snapshot: dict[str, object] | None = None
+        self._sse_frame_id = 0
+        self._sse_frame_bytes: bytes | None = None
+        self._snapshot_json_id = 0
+        self._snapshot_json_bytes: bytes | None = None
         self._closed = False
 
     def publish(self, snapshot: dict[str, object]) -> int:
@@ -90,8 +95,40 @@ class SnapshotFeed:
                 return self._event_id
             self._event_id += 1
             self._snapshot = snapshot
+            self._sse_frame_bytes = None
+            self._snapshot_json_bytes = None
             self._condition.notify_all()
             return self._event_id
+
+    def sse_frame(self, event_id: int, snapshot: dict[str, object]) -> bytes:
+        with self._condition:
+            if self._sse_frame_id == event_id and self._sse_frame_bytes is not None:
+                return self._sse_frame_bytes
+        payload = json.dumps(
+            snapshot,
+            ensure_ascii=False,
+            separators=(",", ":"),
+        ).encode()
+        frame = f"id: {event_id}\nevent: snapshot\ndata: ".encode() + payload + b"\n\n"
+        with self._condition:
+            if self._event_id == event_id:
+                self._sse_frame_id = event_id
+                self._sse_frame_bytes = frame
+        return frame
+
+    def snapshot_json(self, event_id: int, snapshot: dict[str, object]) -> bytes:
+        with self._condition:
+            if self._snapshot_json_id == event_id and self._snapshot_json_bytes is not None:
+                return self._snapshot_json_bytes
+        encoded = json.dumps(
+            {"event_id": event_id, "snapshot": snapshot},
+            ensure_ascii=False,
+        ).encode()
+        with self._condition:
+            if self._event_id == event_id:
+                self._snapshot_json_id = event_id
+                self._snapshot_json_bytes = encoded
+        return encoded
 
     def close(self) -> None:
         with self._condition:
@@ -292,7 +329,7 @@ class DashboardServer:
             if self.feed.is_closed():
                 return
             self.monitor.start()
-            self.httpd.serve_forever()
+            self.httpd.serve_forever(poll_interval=0.05)
         finally:
             self.feed.close()
             self.monitor.stop()
@@ -377,10 +414,7 @@ def _handler(
                     HTTPStatus.SERVICE_UNAVAILABLE,
                 )
                 return
-            self._json(
-                {"event_id": event_id, "snapshot": snapshot},
-                HTTPStatus.OK,
-            )
+            self._json_bytes(feed.snapshot_json(event_id, snapshot), HTTPStatus.OK)
 
         def _events(self) -> None:
             if not sse_budget.acquire():
@@ -410,16 +444,7 @@ def _handler(
                         if snapshot is None:
                             self.wfile.write(b": heartbeat\n\n")
                         else:
-                            payload = json.dumps(
-                                snapshot,
-                                ensure_ascii=False,
-                                separators=(",", ":"),
-                            ).encode()
-                            self.wfile.write(
-                                f"id: {next_id}\nevent: snapshot\ndata: ".encode()
-                                + payload
-                                + b"\n\n"
-                            )
+                            self.wfile.write(feed.sse_frame(next_id, snapshot))
                             event_id = next_id
                         self.wfile.flush()
                 except OSError:
@@ -442,8 +467,11 @@ def _handler(
             }:
                 self.send_error(HTTPStatus.NOT_FOUND)
                 return
-            asset = files("herdr_orchestrator.dashboard.static").joinpath(name)
-            data = asset.read_bytes()
+            data = _ASSET_CACHE.get(name)
+            if data is None:
+                asset = files("herdr_orchestrator.dashboard.static").joinpath(name)
+                data = asset.read_bytes()
+                _ASSET_CACHE[name] = data
             self.send_response(HTTPStatus.OK)
             self.send_header(
                 "Content-Type",
@@ -463,7 +491,9 @@ def _handler(
             self.wfile.write(data)
 
         def _json(self, payload: object, status: HTTPStatus) -> None:
-            data = json.dumps(payload, ensure_ascii=False).encode()
+            self._json_bytes(json.dumps(payload, ensure_ascii=False).encode(), status)
+
+        def _json_bytes(self, data: bytes, status: HTTPStatus) -> None:
             self.send_response(status)
             self.send_header("Content-Type", "application/json; charset=utf-8")
             self.send_header("Content-Length", str(len(data)))
