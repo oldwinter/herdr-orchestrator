@@ -228,7 +228,7 @@ def _read_controller_output(path: Path) -> str:
 
 
 def _open_controller_output(path: Path, nofollow: int) -> BinaryIO:
-    flags = os.O_RDONLY | nofollow
+    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | nofollow
     try:
         descriptor = os.open(path, flags)
     except OSError as exc:

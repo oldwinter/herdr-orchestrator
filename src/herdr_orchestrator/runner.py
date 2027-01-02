@@ -141,6 +141,7 @@ class Coordinator:
                 health_harnesses.append(harness)
         self._health_harnesses = tuple(health_harnesses)
         self._last_health_snapshot: EligibilitySnapshot | None = None
+        self._last_refreshed_harnesses: tuple[Harness, ...] = ()
 
     def initialize(self) -> None:
         self.store.initialize()
@@ -248,11 +249,13 @@ class Coordinator:
         dispatch_deadline: float | None = None,
     ) -> dict[str, object]:
         self.initialize()
+        refresh_harnesses = self._refresh_harnesses_for_run() if self.health is not None else ()
+        self._last_refreshed_harnesses = refresh_harnesses
         health_snapshot = (
             self._health_snapshot(
                 refresh=True,
                 dispatch_deadline=dispatch_deadline,
-                refresh_harnesses=self._refresh_harnesses_for_run(),
+                refresh_harnesses=refresh_harnesses,
             )
             if self.health is not None
             else None
@@ -281,6 +284,7 @@ class Coordinator:
                 ),
                 deadline=dispatch_deadline,
             )
+        self._dispatch_timeout(dispatch_deadline)
         jobs = self.store.claim(
             self.config.name,
             limit=self.config.coordinator.max_parallel,
@@ -497,11 +501,11 @@ class Coordinator:
                 health_snapshot = self._last_health_snapshot
                 break
             if claimed == 0:
-                if active[JobState.RUNNING.value] == 0 and self._waiting_on_constraints():
-                    reason = (
-                        "base_drift_wait" if self._drift_deferred else "dependency_or_gate_wait"
-                    )
-                    break
+                if active[JobState.RUNNING.value] == 0:
+                    wait_reason = self._constraint_wait_reason()
+                    if wait_reason is not None:
+                        reason = wait_reason
+                        break
                 time.sleep(min(self.config.coordinator.poll_seconds, remaining))
         return self._drain_report(
             aggregate,
@@ -515,7 +519,7 @@ class Coordinator:
             health_snapshot=health_snapshot,
         )
 
-    def _waiting_on_constraints(self) -> bool:
+    def _constraint_wait_reason(self) -> str | None:
         constraints = Supervision(
             self.store.path,
             self.config.name,
@@ -523,12 +527,20 @@ class Coordinator:
         ).constraints()
         selected_pending = {
             row["id"]
-            for row in self.store.jobs(self.config.name, workspace=self._workspace_key)
+            for row in self.store.jobs(
+                self.config.name,
+                workspace=self._workspace_key,
+                include_legacy=True,
+            )
             if row["state"] == "pending"
             and row["harness"] in {h.value for h in self.worker_harnesses}
         }
         deferred = {row["job_id"] for row in [*constraints, *self._drift_deferred]}
-        return bool(selected_pending) and selected_pending <= deferred
+        if not selected_pending or not selected_pending <= deferred:
+            return None
+        if any(row["job_id"] in selected_pending for row in self._drift_deferred):
+            return "base_drift_wait"
+        return "dependency_or_gate_wait"
 
     def resume_blocked(
         self,
@@ -783,6 +795,8 @@ class Coordinator:
         )
 
     def _refresh_harnesses_for_run(self) -> tuple[Harness, ...]:
+        if self.config.planner.enabled:
+            return self._health_harnesses
         workspace = self._workspace_key
         pending = set(
             self.store.pending_harnesses(
@@ -793,7 +807,7 @@ class Coordinator:
         )
         if not pending:
             return ()
-        if self.config.planner.enabled or self.store.unplaced_jobs(
+        if self.store.unplaced_jobs(
             self.config.name,
             allowed_harnesses=self.worker_harnesses,
             workspace=workspace,
@@ -837,6 +851,7 @@ class Coordinator:
         dispatch_deadline: float | None = None,
         health_snapshot: EligibilitySnapshot | None = None,
     ) -> bool:
+        del health_snapshot
         if self.health is None or queue.get(JobState.PENDING.value, 0) <= 0:
             return False
         pending = set(
@@ -848,9 +863,19 @@ class Coordinator:
         ) & set(self.worker_harnesses)
         if not pending:
             return False
+        snapshot = self._health_snapshot(refresh=False)
+        can_probe = self.health.live_probe_allowed and (
+            self.readiness_probe is not None or self.health.probe is not None
+        )
+        if can_probe and any(
+            harness not in self._last_refreshed_harnesses
+            and snapshot.record_for(harness).refresh_due(snapshot.evaluated_at)
+            for harness in pending
+        ):
+            return False
         eligible = self._eligible_worker_harnesses(
             dispatch_deadline=dispatch_deadline,
-            health_snapshot=health_snapshot,
+            health_snapshot=snapshot,
         )
         return not (pending & set(eligible))
 

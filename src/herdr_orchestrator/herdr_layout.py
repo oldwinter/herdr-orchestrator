@@ -103,6 +103,20 @@ class HerdrLayout:
     def close_temporary(self, terminal: ProvisionedTerminal) -> None:
         if terminal.placement is PlacementTarget.WORKTREE:
             return
+        if terminal.placement is PlacementTarget.PANE:
+            close_tab = self._forget_batch_terminal(terminal)
+            if close_tab:
+                self._close_tab(terminal.tab_id)
+            else:
+                run_json(
+                    self.runner,
+                    Command(
+                        ["herdr", "pane", "close", terminal.pane_id],
+                        self.workspace,
+                        CONTROL_TIMEOUT_SECONDS,
+                    ),
+                )
+            return
         if terminal.cleanup_kind == "tab":
             self._forget_batch_terminal(terminal)
             self._close_tab(terminal.cleanup_id)
@@ -407,13 +421,16 @@ class HerdrLayout:
             ),
         )
 
-    def _forget_batch_terminal(self, terminal: ProvisionedTerminal) -> None:
+    def _forget_batch_terminal(self, terminal: ProvisionedTerminal) -> bool:
         for key, batch in tuple(self._batch_tabs.items()):
             if batch.tab_id == terminal.tab_id:
-                if terminal.cleanup_kind == "tab":
-                    del self._batch_tabs[key]
-                elif terminal.pane_id in batch.pane_ids:
+                if terminal.pane_id in batch.pane_ids:
                     batch.pane_ids.remove(terminal.pane_id)
+                if not batch.pane_ids:
+                    del self._batch_tabs[key]
+                    return True
+                return False
+        return terminal.cleanup_kind == "tab"
 
 
 def _created_layout(

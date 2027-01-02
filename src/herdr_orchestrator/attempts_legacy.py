@@ -201,9 +201,7 @@ def _legacy_operation(
     error_code = None if blocked_resume else _coalesce(latest or job, job, "error_code")
     phase = AttemptPhase.OUTCOME_COMMITTED.value
     if active:
-        phase = (
-            AttemptPhase.RUNTIME_ACQUIRED.value if blocked_resume else AttemptPhase.CLAIMED.value
-        )
+        phase = AttemptPhase.RUNTIME_ACQUIRED.value
     elif error_code == "lease_expired":
         phase = AttemptPhase.ABANDONED.value
     updated_at = float(latest["observed_at"] if latest is not None else job["updated_at"])

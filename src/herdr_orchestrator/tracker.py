@@ -457,9 +457,11 @@ class GithubTracker:
             if match is None or match.group(3) != ticket.ticket_id:
                 raise TrackerError(f"github_ticket_marker_invalid: {ticket.ticket_id}")
             body = _marked_body(marker, body)
+            blocker_references = self._blocker_references(ticket)
             ready = _marked_body(
                 marker,
-                f"## Parent\n\n{self.spec_url}\n\n{render_ticket(ticket)}",
+                f"## Parent\n\n{self.spec_url}\n\n"
+                f"{render_ticket(ticket, blocker_references=blocker_references)}",
             )
             issue = self._issue(issue_number)
             if issue.url != reference.reference or issue.title != ticket.title:
@@ -661,7 +663,9 @@ class GithubTracker:
                 )
             )
             exact_state = (issue.body == ready and issue.state == "OPEN") or (
-                completed is not None and issue.body == completed and issue.state == "CLOSED"
+                completed is not None
+                and issue.body == completed
+                and issue.state in {"OPEN", "CLOSED"}
             )
             if issue.title != ticket.title or not exact_state:
                 raise TrackerError("github_marker_conflict")
@@ -682,9 +686,11 @@ class GithubTracker:
         if issue_number is None:
             raise TrackerError(f"github_ticket_reference_invalid: {ticket.ticket_id}")
         issue = self._issue(issue_number)
+        blocker_references = self._blocker_references(ticket)
         ready = _marked_body(
             marker,
-            f"## Parent\n\n{self.spec_url}\n\n{render_ticket(ticket)}",
+            f"## Parent\n\n{self.spec_url}\n\n"
+            f"{render_ticket(ticket, blocker_references=blocker_references)}",
         )
         completed = _marked_body(
             marker,
@@ -697,6 +703,15 @@ class GithubTracker:
         if issue.body in {ready, completed} and issue.state == "OPEN":
             return False
         raise TrackerError(f"github_ticket_conflict: {ticket.ticket_id}")
+
+    def _blocker_references(self, ticket: DeliveryTicket) -> dict[str, str]:
+        references: dict[str, str] = {}
+        for blocker in ticket.blocked_by:
+            reference = self.references.get(blocker)
+            if reference is None:
+                raise TrackerError(f"github_blocker_unknown: {blocker}")
+            references[blocker] = reference.reference
+        return references
 
     def _find_or_create_issue(self, title: str, body: str, marker: str) -> str:
         issue = self._find_marked_issue(marker)
@@ -974,7 +989,10 @@ def _read_tracker_text(path: Path) -> str:
     path = _safe_tracker_io_path(path)
     descriptor = -1
     try:
-        descriptor = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+        descriptor = os.open(
+            path,
+            os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOFOLLOW", 0),
+        )
         if not stat.S_ISREG(os.fstat(descriptor).st_mode):
             raise OSError("tracker artifact is not a regular file")
         with os.fdopen(descriptor, "r", encoding="utf-8") as handle:
@@ -999,7 +1017,11 @@ def _write_tracker_text(path: Path, content: str) -> None:
     try:
         descriptor = os.open(
             path,
-            os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0),
+            os.O_WRONLY
+            | os.O_CREAT
+            | os.O_TRUNC
+            | getattr(os, "O_NONBLOCK", 0)
+            | getattr(os, "O_NOFOLLOW", 0),
             0o600,
         )
         if not stat.S_ISREG(os.fstat(descriptor).st_mode):

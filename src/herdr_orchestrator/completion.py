@@ -157,15 +157,19 @@ def compatible_completion(
     policy: CompletionPolicy,
     task_verified: bool | None,
     error_code: str | None = None,
+    *,
+    evidence_summary: str | None = None,
 ) -> CompletionResult:
     if policy is CompletionPolicy.LEGACY_UNVERIFIED:
         return unverified_completion(policy)
     if task_verified is True:
+        if policy is CompletionPolicy.STRUCTURED_V2 and evidence_summary is None:
+            return failed_completion(policy, error_code or "completion_evidence_invalid")
         return CompletionResult(
             policy,
             VerificationClass.VERIFIED,
             CompletionStatus.COMPLETED,
-            None,
+            evidence_summary if policy is CompletionPolicy.STRUCTURED_V2 else None,
             None,
         )
     if task_verified is False:
@@ -259,24 +263,27 @@ def verify_legacy_receipt(
         return None
     if receipt.kind is ReceiptKind.OUTPUT_PREFIX:
         if any(line_starts_with_receipt(line, receipt.value) for line in prompt.splitlines()):
-            raise TransportError("task_receipt_ambiguous")
+            raise TransportError("task_receipt_ambiguous", agent_settled=True)
         output = read_output()
         if not any(
             line_starts_with_receipt(line, receipt.value)
             for line in lines_after_snapshot(output_before or "", output)
         ):
-            raise TransportError("task_receipt_missing")
+            raise TransportError("task_receipt_missing", agent_settled=True)
         return True
     if receipt.kind is ReceiptKind.FILE:
-        current = file_receipt_snapshot(receipt_file_path(receipt, execution_workspace))
+        try:
+            current = file_receipt_snapshot(receipt_file_path(receipt, execution_workspace))
+        except TransportError as exc:
+            raise TransportError(exc.code, summary=exc.summary, agent_settled=True) from exc
         if not current.exists:
-            raise TransportError("task_receipt_missing")
+            raise TransportError("task_receipt_missing", agent_settled=True)
         if current.size == 0:
-            raise TransportError("task_receipt_invalid")
+            raise TransportError("task_receipt_invalid", agent_settled=True)
         if file_before == current:
-            raise TransportError("task_receipt_stale")
+            raise TransportError("task_receipt_stale", agent_settled=True)
         return True
-    raise TransportError("task_receipt_kind_invalid")
+    raise TransportError("task_receipt_kind_invalid", agent_settled=True)
 
 
 def verify_completion(
@@ -506,7 +513,15 @@ def _evidence_summary(value: str) -> str:
     if not value.strip():
         raise _CompletionFailure("completion_evidence_invalid")
     sanitized = sanitize(value)
-    if not isinstance(sanitized, str) or not sanitized:
+    sanitized_size = _utf8_size(sanitized) if isinstance(sanitized, str) else None
+    if (
+        not isinstance(sanitized, str)
+        or not sanitized
+        or sanitized_size is None
+        or sanitized_size > 300
+        or "\n" in sanitized
+        or "\r" in sanitized
+    ):
         raise _CompletionFailure("completion_evidence_invalid")
     return sanitized
 
@@ -571,14 +586,14 @@ def _utf8_size(value: str) -> int | None:
         return None
 
 
-def lines_after_snapshot(before: str, after: str) -> list[str]:
-    before_lines = before.splitlines()
-    after_lines = after.splitlines()
-    if not before_lines:
-        return after_lines
+def _suffix_prefix_overlap(before_lines: list[str], after_lines: list[str]) -> int:
     for overlap in range(min(len(before_lines), len(after_lines)), 0, -1):
         if before_lines[-overlap:] == after_lines[:overlap]:
-            return after_lines[overlap:]
+            return overlap
+    return 0
+
+
+def _subtract_lines(before_lines: list[str], after_lines: list[str]) -> list[str]:
     remaining = Counter(before_lines)
     fresh: list[str] = []
     for line in after_lines:
@@ -587,3 +602,23 @@ def lines_after_snapshot(before: str, after: str) -> list[str]:
         else:
             fresh.append(line)
     return fresh
+
+
+def lines_after_snapshot(before: str, after: str) -> list[str]:
+    before_lines = before.splitlines()
+    after_lines = after.splitlines()
+    if not before_lines:
+        return after_lines
+    overlap = _suffix_prefix_overlap(before_lines, after_lines)
+    common = 0
+    limit = min(len(before_lines), len(after_lines))
+    while common < limit and before_lines[common] == after_lines[common]:
+        common += 1
+    trimmed = _suffix_prefix_overlap(before_lines[:-1], after_lines) if len(before_lines) > 1 else 0
+    if overlap >= common and overlap >= trimmed and overlap > 0:
+        return after_lines[overlap:]
+    if common >= trimmed and common > 0:
+        return _subtract_lines(before_lines[common:], after_lines[common:])
+    if trimmed > 0:
+        return after_lines[trimmed:]
+    return _subtract_lines(before_lines, after_lines)

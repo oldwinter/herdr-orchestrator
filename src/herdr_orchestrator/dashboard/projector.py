@@ -79,10 +79,20 @@ class RuntimeProjector:
         runtime = dict(agent) if agent is not None else None
         state = str(row["state"])
         drift: list[str] = []
+        lease_until = row.get("lease_until")
+        lease_deadline = (
+            float(lease_until)
+            if isinstance(lease_until, (int, float)) and not isinstance(lease_until, bool)
+            else None
+        )
+        active_resume = (
+            state == "blocked" and lease_deadline is not None and lease_deadline > generated_at
+        )
         if state == "running" and runtime is None:
             drift.append("running_agent_missing")
         if (
             state in TERMINAL_JOB_STATES
+            and not active_resume
             and runtime is not None
             and runtime.get("agent_status") == "working"
         ):
@@ -93,11 +103,10 @@ class RuntimeProjector:
             and row["herdr_workspace_id"] != runtime.get("workspace_id")
         ):
             drift.append("workspace_mismatch")
-        lease_until = row.get("lease_until")
         if (
-            state == "running"
-            and isinstance(lease_until, (int, float))
-            and lease_until <= generated_at
+            state in {"running", "blocked"}
+            and lease_deadline is not None
+            and lease_deadline <= generated_at
         ):
             drift.append("lease_expired")
         return {

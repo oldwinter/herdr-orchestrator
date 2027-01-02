@@ -210,7 +210,11 @@ def exclusive_file_claim(
         candidate = validate_artifact_path(candidate)
         descriptor = os.open(
             candidate,
-            os.O_RDWR | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0),
+            os.O_RDWR
+            | os.O_CREAT
+            | os.O_APPEND
+            | getattr(os, "O_NONBLOCK", 0)
+            | getattr(os, "O_NOFOLLOW", 0),
             0o600,
         )
         if not stat.S_ISREG(os.fstat(descriptor).st_mode):

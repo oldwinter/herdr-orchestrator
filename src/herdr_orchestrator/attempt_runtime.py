@@ -25,6 +25,8 @@ from herdr_orchestrator.model import (
 from herdr_orchestrator.protocol import Command, CommandRunner, TransportError, run_json
 
 CONTROL_TIMEOUT_SECONDS = 10
+PROMPT_TIMEOUT_ERRORS = frozenset({"herdr_timeout", "timeout"})
+SETTLED_STATES = frozenset({AgentState.IDLE, AgentState.DONE})
 AMBIGUOUS_RESPONSE_SUBMISSION_ERRORS = frozenset(
     {
         "herdr_command_failed",
@@ -34,6 +36,67 @@ AMBIGUOUS_RESPONSE_SUBMISSION_ERRORS = frozenset(
         "timeout",
     }
 )
+
+
+def reconcile_prompt_error(
+    raw_runner: CommandRunner,
+    workspace: Path,
+    name: str,
+    exc: TransportError,
+    *,
+    baseline_sequence: int,
+    acceptance_started: float,
+    resubmit_enter: Callable[[], Mapping[str, Any]],
+) -> tuple[Mapping[str, Any], AgentState, int]:
+    ambiguous = {"agent_prompt_stalled", *AMBIGUOUS_RESPONSE_SUBMISSION_ERRORS}
+    if exc.code not in ambiguous:
+        raise exc
+    try:
+        result = run_json(
+            raw_runner,
+            Command(["herdr", "agent", "get", name], workspace, CONTROL_TIMEOUT_SECONDS),
+        )
+        stalled = result.get("agent")
+        if not isinstance(stalled, Mapping):
+            raise TransportError("unsafe_turn_adoption")
+        state = _strict_state(stalled)
+        sequence = _sequence(stalled)
+    except TransportError as reconcile_error:
+        raise TransportError(
+            "unsafe_turn_adoption",
+            summary=prompt_acceptance_summary(acceptance_started, baseline_sequence, None),
+        ) from reconcile_error
+    if sequence < baseline_sequence:
+        raise TransportError("unsafe_turn_adoption") from exc
+    if exc.code in PROMPT_TIMEOUT_ERRORS and sequence == baseline_sequence:
+        raise TransportError(
+            "prompt_acceptance_timeout",
+            summary=prompt_acceptance_summary(acceptance_started, sequence, state),
+        ) from exc
+    if exc.code != "agent_prompt_stalled" and exc.code not in PROMPT_TIMEOUT_ERRORS:
+        if sequence == baseline_sequence and state in SETTLED_STATES:
+            raise exc
+        if sequence == baseline_sequence:
+            raise TransportError("unsafe_turn_adoption") from exc
+    if sequence == baseline_sequence and state is AgentState.IDLE:
+        stalled = resubmit_enter()
+        state = _strict_state(stalled)
+        sequence = _sequence(stalled)
+    if sequence < baseline_sequence:
+        raise TransportError("unsafe_turn_adoption") from exc
+    if sequence == baseline_sequence:
+        raise TransportError("agent_turn_not_observed") from exc
+    return stalled, state, sequence
+
+
+def _strict_state(agent: Mapping[str, Any]) -> AgentState:
+    value = agent.get("agent_status")
+    if not isinstance(value, str):
+        raise TransportError("unsafe_turn_adoption")
+    try:
+        return AgentState(value)
+    except ValueError as exc:
+        raise TransportError("unsafe_turn_adoption") from exc
 
 
 class RecoveryHost(Protocol):
@@ -238,7 +301,7 @@ def recover_turn(
         if state not in {AgentState.IDLE, AgentState.DONE, AgentState.BLOCKED}:
             raise TransportError("unsafe_turn_adoption")
         try:
-            host._raise_for_runtime_error(agent_name, harness, state)
+            host._raise_for_runtime_error(runtime.agent_name, harness, state)
         except TransportError as exc:
             if not exc.agent_settled:
                 raise
@@ -479,7 +542,7 @@ def wait_after_response(
             return _state(current), _sequence(current)
         if time.monotonic() >= deadline:
             raise TransportError("herdr_timeout")
-        host.sleeper(0.5)
+        host._sleep_until(0.5, deadline)
 
 
 def _read_agent(host: RecoveryHost, name: str) -> Mapping[str, Any]:

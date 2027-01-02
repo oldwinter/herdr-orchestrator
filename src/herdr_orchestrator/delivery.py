@@ -609,7 +609,7 @@ class StandardizedDelivery(
                 not_yet_specified=resolution.not_yet_specified,
                 out_of_scope=resolution.out_of_scope,
             )
-            _write_json(map_path, map_payload(map_))
+            _write_json(self._run_root / "wayfinder-map-resolved.json", map_payload(map_))
             self._record(
                 "wayfinder_decision_resolved",
                 {
@@ -1144,10 +1144,14 @@ class StandardizedDelivery(
                     },
                 )
                 raise DeliveryEscalation("principal_proxy_sensitive_escalation")
-            decision_file = self._run_root / "proxy" / f"{agent_name}-{proxy_round + 1}.json"
+            decision_file = (
+                self._run_root / "proxy" / f"{agent_name}-{question_hash}-{proxy_round + 1}.json"
+            )
             self._run_proxy_decision(
                 question,
                 decision_file,
+                worker_name=agent_name,
+                question_hash=question_hash,
                 proxy_round=proxy_round + 1,
             )
             decision = load_proxy_decision(decision_file)
@@ -1175,6 +1179,8 @@ class StandardizedDelivery(
                 proxy_round=proxy_round + 1,
                 decision_file=decision_file,
             )
+        if outcome.state is not AgentState.BLOCKED:
+            return outcome
         raise DeliveryError("principal_proxy_rounds_exhausted")
 
     def _respond_with_journal(
@@ -1357,25 +1363,26 @@ class StandardizedDelivery(
         question: str,
         decision_file: Path,
         *,
+        worker_name: str,
+        question_hash: str,
         proxy_round: int,
     ) -> None:
         _safe_delivery_path(decision_file, root=self._run_root)
         decision_file.parent.mkdir(parents=True, exist_ok=True)
-        name = _agent_name(
-            f"principal-proxy-{proxy_round}",
-            self.config.workspace,
-            self.controller,
-        )
+        scope = hashlib.sha256(f"{worker_name}\0{question_hash}".encode()).hexdigest()[:12]
+        role = f"principal-proxy-{scope}-{proxy_round}"
+        name = _agent_name(role, self.config.workspace, self.controller)
         prompt = principal_proxy_prompt(self._goal, question, decision_file)
         self._dispatch_artifact(
             self.config.workspace,
             self.controller,
             prompt,
             decision_file,
-            role=f"principal-proxy-{proxy_round}",
+            role=role,
             journal_context={
+                "worker": worker_name,
                 "proxy_round": proxy_round,
-                "question_hash": hashlib.sha256(question.encode()).hexdigest()[:12],
+                "question_hash": question_hash,
             },
             use_principal_proxy=False,
             agent_name_override=name,

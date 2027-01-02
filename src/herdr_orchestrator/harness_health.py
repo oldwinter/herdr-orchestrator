@@ -62,6 +62,7 @@ _TASK_FAILURES = frozenset(
         "task_receipt_missing",
         "task_receipt_path_invalid",
         "task_receipt_stale",
+        "task_receipt_too_large",
         "task_receipt_unreadable",
         "completion_verification_failed",
         "completion_reported_failed",
@@ -360,13 +361,14 @@ class HarnessHealth:
             )
             if deadline is None:
                 for harness in due:
-                    self._refresh(harness, active_probe, timeout_seconds)
+                    self._refresh(harness, active_probe, timeout_seconds, force=force_refresh)
             else:
                 self._refresh_concurrently(
                     due,
                     active_probe,
                     timeout_seconds,
                     deadline,
+                    force=force_refresh,
                 )
             now = self._now()
             records = self._apply_static_reasons(
@@ -519,7 +521,12 @@ class HarnessHealth:
         now = self._now()
         current = self._records((harness,), now)[0]
         if not force and not current.refresh_due(now):
-            return {"status": current.status.value, "error_code": current.reason}
+            return {
+                "status": current.status.value,
+                "error_code": (
+                    None if current.status is HarnessHealthStatus.READY else current.reason
+                ),
+            }
         return self._probe_with_lease(
             harness,
             probe,
@@ -582,6 +589,8 @@ class HarnessHealth:
     ) -> HarnessHealthRecord | None:
         """Classify runtime outcome; task-specific blocked/receipt failures are neutral."""
         code = _bounded_reason(outcome.error_code)
+        if outcome.error_code not in (None, "") and not code:
+            code = "readiness_reason_invalid"
         if (
             outcome.state is AgentState.BLOCKED
             and code not in _HARD_FAILURES
@@ -692,6 +701,7 @@ class HarnessHealth:
         timeout_seconds: int | None,
         *,
         deadline: float | None = None,
+        force: bool = False,
     ) -> None:
         if probe is None or timeout_seconds == 0 or not self.live_probe_allowed:
             return
@@ -701,6 +711,7 @@ class HarnessHealth:
             timeout_seconds,
             source=HealthSource.PROBE,
             deadline=deadline,
+            force=force,
         )
 
     def _refresh_concurrently(
@@ -709,6 +720,8 @@ class HarnessHealth:
         probe: HealthProbe | None,
         timeout_seconds: int | None,
         deadline: float,
+        *,
+        force: bool = False,
     ) -> None:
         if not harnesses or probe is None or timeout_seconds == 0 or not self.live_probe_allowed:
             return
@@ -719,8 +732,8 @@ class HarnessHealth:
             thread = threading.Thread(
                 target=self._refresh,
                 args=(harness, probe, timeout_seconds),
-                kwargs={"deadline": deadline},
-                daemon=False,
+                kwargs={"deadline": deadline, "force": force},
+                daemon=True,
                 name=f"harness-health-{harness.value}",
             )
             thread.start()
@@ -745,16 +758,15 @@ class HarnessHealth:
             return {"status": "unavailable", "error_code": "readiness_ci_forbidden"}
         now = self._now()
         configured_timeout = timeout_seconds or self.probe_timeout_seconds
-        deadline_exhausted = False
         if deadline is not None:
             remaining = deadline - time.monotonic()
             if remaining <= PROBE_COMMIT_GRACE_SECONDS:
-                deadline_exhausted = True
-            else:
-                configured_timeout = min(configured_timeout, max(1, int(remaining)))
-        probe_deadline = deadline or (time.monotonic() + configured_timeout)
+                return {"status": "timeout", "error_code": "timeout"}
+            configured_timeout = min(configured_timeout, max(1, int(remaining)))
+        local_deadline = time.monotonic() + configured_timeout
+        probe_deadline = local_deadline if deadline is None else min(deadline, local_deadline)
         owner = f"health-{os.getpid()}-{threading.get_ident()}-{uuid.uuid4().hex[:12]}"
-        lease_seconds = max(30.0, float(timeout_seconds or self.probe_timeout_seconds) + 5.0)
+        lease_seconds = max(30.0, float(configured_timeout) + 5.0)
         with self._refresh_lock:
             lease = self.store.acquire_harness_probe_lease(
                 workflow=self.workflow_name,
@@ -769,24 +781,18 @@ class HarnessHealth:
             return {"status": "error", "error_code": "readiness_probe_in_progress"}
         try:
             result: Mapping[str, object]
-            if deadline_exhausted:
+            try:
+                result = self._invoke_probe(
+                    probe,
+                    harness,
+                    configured_timeout,
+                    deadline=probe_deadline,
+                )
+            except Exception:
                 result = {
-                    "status": "timeout",
-                    "error_code": "timeout",
+                    "status": HarnessHealthStatus.DEGRADED.value,
+                    "error_code": "readiness_probe_failed",
                 }
-            else:
-                try:
-                    result = self._invoke_probe(
-                        probe,
-                        harness,
-                        configured_timeout,
-                        deadline=probe_deadline,
-                    )
-                except Exception:
-                    result = {
-                        "status": HarnessHealthStatus.DEGRADED.value,
-                        "error_code": "readiness_probe_failed",
-                    }
             if probe_deadline - time.monotonic() <= 0:
                 result = {
                     "status": "timeout",
@@ -818,6 +824,7 @@ class HarnessHealth:
                     workspace=self.workspace,
                     harness=harness,
                     owner=owner,
+                    expected_revision=lease.revision,
                 )
 
     def _invoke_probe(

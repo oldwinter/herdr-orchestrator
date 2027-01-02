@@ -1055,7 +1055,12 @@ def probe_harness_readiness(
         "herdr_unavailable": "unavailable",
         "not_in_herdr": "unavailable",
     }
-    if outcome.state in {AgentState.IDLE, AgentState.DONE} and outcome.task_verified is True:
+    if (
+        outcome.error_code is None
+        and outcome.agent_settled is not False
+        and outcome.state in {AgentState.IDLE, AgentState.DONE}
+        and outcome.task_verified is True
+    ):
         status = "ready"
     else:
         status = status_by_error.get(outcome.error_code or "", "error")

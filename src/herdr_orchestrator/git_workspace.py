@@ -124,6 +124,7 @@ class GitWorkspace:
             check=False,
         )
         if process.returncode != 0:
+            self._git(integration.path, "merge", "--abort", check=False)
             raise GitWorkspaceError(f"ticket_merge_failed: {ticket.branch}")
         return self._git(integration.path, "rev-parse", "HEAD").stdout.strip()
 
