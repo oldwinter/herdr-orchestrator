@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 import sqlite3
 import threading
 import time
@@ -477,6 +478,8 @@ class Store:
             connection.execute(f"ALTER TABLE {table} ADD COLUMN {column} {declaration}")
 
     def enqueue(self, job: NewJob) -> tuple[int, bool]:
+        if isinstance(job.max_attempts, bool) or job.max_attempts < 1:
+            raise StoreError("max_attempts_invalid")
         now = time.time()
         completion_policy = _completion_policy(job.receipt, job.completion_policy)
         with self._transaction() as connection:
@@ -610,6 +613,8 @@ class Store:
     ) -> list[ClaimedJob]:
         if limit <= 0:
             return []
+        if isinstance(lease_seconds, bool) or lease_seconds <= 0:
+            raise StoreError("lease_seconds_invalid")
         if require_fresh_health and workspace is None:
             raise StoreError("health_workspace_required")
         now = time.time()
@@ -970,7 +975,7 @@ class Store:
         with self._transaction() as connection:
             existing = connection.execute(
                 """
-                SELECT revision, observed_at, probe_owner
+                SELECT revision, observed_at, probe_owner, status, source
                 FROM harness_health
                 WHERE workflow = ? AND workspace = ? AND harness = ?
                 """,
@@ -1028,7 +1033,14 @@ class Store:
                     probe_owner=probe_owner,
                     current_revision=current_revision,
                     expected_owner=expected_owner,
-                    clear_probe_lease=clear_probe_lease,
+                    clear_probe_lease=(
+                        clear_probe_lease
+                        or (
+                            expected_revision is None
+                            and probe_owner is None
+                            and probe_lease_until is None
+                        )
+                    ),
                 )
             )
         return cursor.rowcount == 1
@@ -1093,7 +1105,11 @@ class Store:
         """Reserve a probe and return its immutable revision/owner fence."""
         if not owner:
             raise StoreError("health_owner_required")
-        if lease_seconds <= 0:
+        if (
+            isinstance(lease_seconds, bool)
+            or not math.isfinite(lease_seconds)
+            or lease_seconds <= 0
+        ):
             raise StoreError("health_lease_seconds_invalid")
         lease_until = now + lease_seconds
         with self._transaction() as connection:
@@ -1117,7 +1133,6 @@ class Store:
                 (workflow, str(workspace), harness.value),
             ).fetchone()
             active_until = row["probe_lease_until"] if row is not None else None
-            active_owner = row["probe_owner"] if row is not None else None
             if row is not None:
                 status = str(row["status"])
                 expires_at = row["expires_at"]
@@ -1136,11 +1151,7 @@ class Store:
                     and cooldown_until > now
                 ):
                     return None
-            if (
-                isinstance(active_until, (int, float))
-                and active_until > now
-                and active_owner != owner
-            ):
+            if isinstance(active_until, (int, float)) and active_until > now:
                 return None
             revision = int(row["revision"]) if row is not None else 0
             cursor = connection.execute(
@@ -1163,17 +1174,20 @@ class Store:
         workspace: str | Path,
         harness: Harness,
         owner: str,
+        expected_revision: int | None = None,
     ) -> None:
+        query = """
+            UPDATE harness_health
+            SET probe_lease_until = NULL, probe_owner = NULL
+            WHERE workflow = ? AND workspace = ? AND harness = ?
+              AND probe_owner = ?
+        """
+        params: list[object] = [workflow, str(workspace), harness.value, owner]
+        if expected_revision is not None:
+            query += " AND revision = ?"
+            params.append(expected_revision)
         with self._transaction() as connection:
-            connection.execute(
-                """
-                UPDATE harness_health
-                SET probe_lease_until = NULL, probe_owner = NULL
-                WHERE workflow = ? AND workspace = ? AND harness = ?
-                  AND probe_owner = ?
-                """,
-                (workflow, str(workspace), harness.value, owner),
-            )
+            connection.execute(query, params)
 
     def pending_harnesses(
         self,
@@ -1293,6 +1307,8 @@ class Store:
                 """
                 UPDATE jobs
                 SET state = ?, max_attempts = ?, available_at = ?, lease_until = NULL,
+                    agent_name = NULL, execution_path = NULL, herdr_workspace_id = NULL,
+                    current_attempt_id = NULL,
                     error_code = NULL, error_summary = NULL, agent_settled = NULL,
                     task_verified = NULL, verification_class = ?, completion_status = NULL,
                     completion_evidence_summary = NULL, completion_error_code = NULL,

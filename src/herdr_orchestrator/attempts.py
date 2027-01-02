@@ -58,9 +58,7 @@ class _ResumeLease:
 
 _SETTLED_AGENT_STATES = frozenset({AgentState.IDLE, AgentState.DONE})
 _PHASE_PREDECESSORS: dict[AttemptPhase, frozenset[AttemptPhase]] = {
-    AttemptPhase.RUNTIME_ACQUIRED: frozenset(
-        {AttemptPhase.CLAIMED, AttemptPhase.OUTCOME_COMMITTED}
-    ),
+    AttemptPhase.RUNTIME_ACQUIRED: frozenset({AttemptPhase.CLAIMED}),
     AttemptPhase.PROMPT_ACCEPTED: frozenset({AttemptPhase.RUNTIME_ACQUIRED}),
     AttemptPhase.SETTLED: frozenset({AttemptPhase.PROMPT_ACCEPTED}),
     AttemptPhase.RECEIPT_OBSERVED: frozenset({AttemptPhase.SETTLED}),
@@ -459,9 +457,22 @@ class AttemptLedger:
         attempt_cursor = connection.execute(
             """
             UPDATE job_attempts SET lease_owner = ?, lease_until = ?, updated_at = ?
-            WHERE id = ? AND job_id = ? AND fencing_token = ? AND lease_until <= ?
+            WHERE id = ? AND job_id = ? AND fencing_token = ?
+              AND phase = ? AND operation_token = ? AND operation_sequence = ?
+              AND lease_until <= ?
             """,
-            (owner, lease_until, now, attempt["id"], row["id"], attempt["fencing_token"], now),
+            (
+                owner,
+                lease_until,
+                now,
+                attempt["id"],
+                row["id"],
+                attempt["fencing_token"],
+                attempt["phase"],
+                attempt["operation_token"],
+                attempt["operation_sequence"],
+                now,
+            ),
         )
         job_cursor = connection.execute(
             """
@@ -506,6 +517,66 @@ class AttemptLedger:
         )
 
     @staticmethod
+    def _progress_completion(
+        job: ClaimedJob,
+        progress: AttemptProgress,
+    ) -> tuple[CompletionResult | None, bool | None]:
+        completion = progress.completion
+        if completion is None and progress.phase is AttemptPhase.RECEIPT_OBSERVED:
+            completion = compatible_completion(
+                job.completion_policy,
+                progress.task_verified,
+                progress.error_code,
+            )
+        if completion is not None and completion.policy is not job.completion_policy:
+            raise StoreError("completion_policy_mismatch")
+        task_verified = (
+            completion.task_verified if completion is not None else progress.task_verified
+        )
+        return completion, task_verified
+
+    @staticmethod
+    def _progress_update_params(
+        job: ClaimedJob,
+        progress: AttemptProgress,
+        completion: CompletionResult | None,
+        task_verified: bool | None,
+        now: float,
+    ) -> tuple[object, ...]:
+        return (
+            progress.phase.value,
+            progress.agent_name,
+            progress.pane_id,
+            progress.herdr_workspace_id,
+            progress.execution_path,
+            progress.agent_session_id,
+            progress.prompt_baseline_sequence,
+            progress.prompt_accepted_sequence,
+            progress.state_change_sequence,
+            progress.agent_state.value if progress.agent_state is not None else None,
+            int(progress.member_reused) if progress.member_reused is not None else None,
+            int(progress.agent_settled) if progress.agent_settled is not None else None,
+            int(task_verified) if task_verified is not None else None,
+            completion.verification.value if completion is not None else None,
+            (
+                completion.status.value
+                if completion is not None and completion.status is not None
+                else None
+            ),
+            completion.evidence_summary if completion is not None else None,
+            completion.error_code if completion is not None else None,
+            progress.error_code,
+            _bounded_error_summary(progress.error_summary),
+            now,
+            job.attempt_id,
+            job.job_id,
+            job.fencing_token,
+            job.lease_owner,
+            job.operation_token,
+            now,
+        )
+
+    @staticmethod
     def record_progress(
         connection: sqlite3.Connection,
         job: ClaimedJob,
@@ -522,18 +593,7 @@ class AttemptLedger:
         predecessors = _PHASE_PREDECESSORS.get(progress.phase, frozenset())
         if current is not progress.phase and current not in predecessors:
             raise StoreError("attempt_phase_invalid")
-        completion = progress.completion
-        if completion is None and progress.phase is AttemptPhase.RECEIPT_OBSERVED:
-            completion = compatible_completion(
-                job.completion_policy,
-                progress.task_verified,
-                progress.error_code,
-            )
-        if completion is not None and completion.policy is not job.completion_policy:
-            raise StoreError("completion_policy_mismatch")
-        task_verified = (
-            completion.task_verified if completion is not None else progress.task_verified
-        )
+        completion, task_verified = AttemptLedger._progress_completion(job, progress)
         cursor = connection.execute(
             """
             UPDATE job_attempts
@@ -557,47 +617,17 @@ class AttemptLedger:
             WHERE id = ? AND job_id = ? AND fencing_token = ?
               AND lease_owner = ? AND operation_token = ? AND lease_until > ?
             """,
-            (
-                progress.phase.value,
-                progress.agent_name,
-                progress.pane_id,
-                progress.herdr_workspace_id,
-                progress.execution_path,
-                progress.agent_session_id,
-                progress.prompt_baseline_sequence,
-                progress.prompt_accepted_sequence,
-                progress.state_change_sequence,
-                progress.agent_state.value if progress.agent_state is not None else None,
-                int(progress.member_reused) if progress.member_reused is not None else None,
-                int(progress.agent_settled) if progress.agent_settled is not None else None,
-                int(task_verified) if task_verified is not None else None,
-                completion.verification.value if completion is not None else None,
-                (
-                    completion.status.value
-                    if completion is not None and completion.status is not None
-                    else None
-                ),
-                completion.evidence_summary if completion is not None else None,
-                completion.error_code if completion is not None else None,
-                progress.error_code,
-                _bounded_error_summary(progress.error_summary),
-                now,
-                job.attempt_id,
-                job.job_id,
-                job.fencing_token,
-                job.lease_owner,
-                job.operation_token,
-                now,
-            ),
+            AttemptLedger._progress_update_params(job, progress, completion, task_verified, now),
         )
         if cursor.rowcount != 1:
             raise StoreError("job_lease_lost")
-        connection.execute(
+        job_cursor = connection.execute(
             """
             UPDATE jobs
             SET agent_name = ?, execution_path = COALESCE(?, execution_path),
                 herdr_workspace_id = COALESCE(?, herdr_workspace_id), updated_at = ?
             WHERE id = ? AND current_attempt_id = ?
+              AND state IN (?, ?) AND correlation_id = ?
             """,
             (
                 progress.agent_name,
@@ -606,8 +636,13 @@ class AttemptLedger:
                 now,
                 job.job_id,
                 job.attempt_id,
+                JobState.RUNNING.value,
+                JobState.BLOCKED.value,
+                job.correlation_id,
             ),
         )
+        if job_cursor.rowcount != 1:
+            raise StoreError("job_lease_lost")
         return True
 
     @staticmethod
@@ -779,7 +814,8 @@ class AttemptLedger:
             """
             UPDATE jobs
             SET state = ?, available_at = ?, lease_until = NULL, agent_name = ?,
-                error_code = ?, execution_path = ?, herdr_workspace_id = ?,
+                error_code = ?, execution_path = COALESCE(?, execution_path),
+                herdr_workspace_id = COALESCE(?, herdr_workspace_id),
                 agent_settled = ?, task_verified = ?, error_summary = ?,
                 completion_policy = ?, verification_class = ?, completion_status = ?,
                 completion_evidence_summary = ?, completion_error_code = ?,
@@ -955,6 +991,7 @@ class AttemptLedger:
                 UPDATE job_attempts
                 SET lease_owner = ?, lease_until = ?, updated_at = ?, finished_at = NULL
                 WHERE id = ? AND job_id = ? AND fencing_token = ?
+                  AND phase = ? AND operation_token = ? AND operation_sequence = ?
                   AND (lease_until IS NULL OR lease_until <= ?)
                 """,
                 (
@@ -964,6 +1001,9 @@ class AttemptLedger:
                     attempt["id"],
                     job["id"],
                     attempt["fencing_token"],
+                    attempt["phase"],
+                    attempt["operation_token"],
+                    attempt["operation_sequence"],
                     now,
                 ),
             )
@@ -1027,6 +1067,8 @@ class AttemptLedger:
                 error_code = NULL, error_summary = NULL,
                 finished_at = NULL, updated_at = ?
             WHERE id = ? AND job_id = ? AND fencing_token = ?
+              AND phase = ? AND phase != ? AND operation_token = ?
+              AND operation_sequence = ?
               AND (lease_until IS NULL OR lease_until <= ?)
             """,
             (
@@ -1040,6 +1082,10 @@ class AttemptLedger:
                 attempt["id"],
                 job["id"],
                 attempt["fencing_token"],
+                attempt["phase"],
+                AttemptPhase.ATTENTION.value,
+                attempt["operation_token"],
+                attempt["operation_sequence"],
                 now,
             ),
         )
@@ -1126,12 +1172,15 @@ class AttemptLedger:
     def _owner_matches(row: sqlite3.Row | None, job: ClaimedJob, now: float) -> bool:
         return bool(
             row is not None
+            and row["job_state"] in {JobState.RUNNING.value, JobState.BLOCKED.value}
+            and row["job_correlation_id"] == job.correlation_id
             and row["job_current_attempt_id"] is not None
             and int(row["job_current_attempt_id"]) == job.attempt_id
             and int(row["attempt"]) == job.attempt
             and row["fencing_token"] == job.fencing_token
             and row["lease_owner"] == job.lease_owner
             and row["operation_token"] == job.operation_token
+            and int(row["operation_sequence"]) == job.operation_sequence
             and row["lease_until"] is not None
             and float(row["lease_until"]) > now
         )

@@ -124,7 +124,11 @@ def command(config: WorkflowConfig, args: argparse.Namespace) -> int:
         result = {"gates": mail.gates()}
     else:
         result = {
-            "jobs": store.jobs(config.name, workspace=config.workspace),
+            "jobs": store.jobs(
+                config.name,
+                workspace=str(config.workspace.resolve()),
+                include_legacy=True,
+            ),
             "constraints": mail.constraints(),
         }
     print(json.dumps(result, ensure_ascii=False, sort_keys=True))

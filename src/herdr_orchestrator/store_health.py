@@ -84,6 +84,8 @@ def normalize_health_write_fence(
             raise StoreError("health_revision_invalid")
         if not expected_owner:
             raise StoreError("health_owner_required")
+    elif expected_owner is not None:
+        raise StoreError("health_revision_required")
     return expected_revision, expected_owner, probe_owner
 
 
@@ -99,7 +101,13 @@ def health_row_accepts_write(
     if expected_revision is None:
         if observed_at < persisted_at:
             return False
-        return not (observed_at == persisted_at and current_revision != 0)
+        if observed_at == persisted_at:
+            return (
+                current_revision == 0
+                and existing["status"] == "unknown"
+                and existing["source"] == "none"
+            )
+        return True
     return not (
         observed_at < persisted_at
         or current_revision != expected_revision

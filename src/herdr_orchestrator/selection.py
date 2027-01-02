@@ -131,7 +131,7 @@ def _select_auto_controller(
             timeout_seconds=health_timeout_seconds,
             deadline=health_deadline,
         )
-        eligible = set(snapshot.eligible_harnesses)
+        eligible = set(candidates) & set(snapshot.eligible_harnesses)
     for harness in AUTO_CONTROLLER_ORDER:
         if harness in eligible and (
             health is not None or executable_finder(harness.value) is not None
@@ -143,7 +143,8 @@ def _select_auto_controller(
         assert health is not None
         health.record_selection(snapshot, role="controller")
         reasons = ",".join(
-            f"{harness.value}={snapshot.record_for(harness).reason}" for harness in candidates
+            f"{harness.value}={snapshot.reasons.get(harness.value, 'health_unknown')}"
+            for harness in candidates
         )
         raise ValueError(f"controller_harness_unavailable:{reasons}")
     raise ValueError("controller_harness_unavailable")

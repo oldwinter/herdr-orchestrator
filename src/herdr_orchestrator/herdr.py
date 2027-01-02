@@ -276,7 +276,8 @@ class HerdrTransport:
         except TransportError as exc:
             completion = failed_completion(completion_policy, exc.code)
             phase_timings_ms["total"] = attempt_runtime.elapsed_ms(dispatch_started)
-            terminal = self._created_terminals.get(name)
+            with self._provision_lock:
+                terminal = None if reused else self._created_terminals.get(name)
             return DispatchOutcome(
                 agent_name=name,
                 state=AgentState.BLOCKED if exc.code == "agent_blocked" else AgentState.UNKNOWN,
@@ -284,17 +285,17 @@ class HerdrTransport:
                 pane_id=terminal.pane_id if terminal is not None else pane_id,
                 error_code=exc.code,
                 placement=dispatch_context.placement,
-                execution_path=str(
-                    terminal.cwd
+                execution_path=(
+                    str(terminal.cwd)
                     if terminal is not None
-                    else self._layout.execution_workspace(dispatch_context)
+                    else self._safe_execution_path(dispatch_context)
                 ),
                 herdr_workspace_id=(
                     terminal.workspace_id if terminal is not None else workspace_id
                 ),
                 task_verified=completion.task_verified,
                 error_summary=exc.summary,
-                agent_settled=(exc.agent_settled or state in SETTLED_STATES),
+                agent_settled=exc.agent_settled,
                 phase_timings_ms=phase_timings_ms,
                 completion=completion,
             )
@@ -474,7 +475,7 @@ class HerdrTransport:
                 error_code=exc.code,
                 placement=context.placement if context is not None else None,
                 execution_path=(
-                    str(self._layout.execution_workspace(context)) if context is not None else None
+                    self._safe_execution_path(context) if context is not None else None
                 ),
                 herdr_workspace_id=workspace_id,
                 task_verified=completion.task_verified,
@@ -538,11 +539,18 @@ class HerdrTransport:
             )
         return current, pane_id, workspace_id, execution_workspace
 
+    def _safe_execution_path(self, context: DispatchContext) -> str | None:
+        try:
+            return str(self._layout.execution_workspace(context))
+        except TransportError:
+            return None
+
     def close_created_agent(self, name: str) -> None:
-        terminal = self._created_terminals.pop(name, None)
-        if terminal is None:
-            return
-        self._layout.close_temporary(terminal)
+        with self._provision_lock:
+            terminal = self._created_terminals.pop(name, None)
+            if terminal is None:
+                return
+            self._layout.close_temporary(terminal)
 
     def close_agent_terminal(
         self,
@@ -679,6 +687,9 @@ class HerdrTransport:
             if refresh_visible_label:
                 self._layout.refresh_visible_label(agent, context)
             pane_id = _non_empty_string(agent, "pane_id")
+            stale_terminal = self._created_terminals.get(name)
+            if stale_terminal is not None and stale_terminal.pane_id != pane_id:
+                self._created_terminals.pop(name, None)
             raw_workspace_id = agent.get("workspace_id")
             workspace_id = (
                 raw_workspace_id.strip()
@@ -1005,47 +1016,17 @@ class HerdrTransport:
                 )
             )
         except TransportError as exc:
-            if exc.code not in {"agent_prompt_stalled", *PROMPT_TIMEOUT_ERRORS}:
-                raise
-            try:
-                stalled = _agent_payload(
-                    run_json(
-                        self.runner,
-                        Command(
-                            ["herdr", "agent", "get", name],
-                            self.workspace,
-                            CONTROL_TIMEOUT_SECONDS,
-                        ),
-                    )
-                )
-            except TransportError as reconcile_error:
-                if exc.code not in PROMPT_TIMEOUT_ERRORS:
-                    raise
-                raise TransportError(
-                    "prompt_acceptance_timeout",
-                    summary=attempt_runtime.prompt_acceptance_summary(
-                        acceptance_started,
-                        baseline_sequence,
-                        None,
-                    ),
-                ) from reconcile_error
-            state = _agent_state(stalled)
-            sequence = _state_change_sequence(stalled)
-            if exc.code in PROMPT_TIMEOUT_ERRORS and sequence <= baseline_sequence:
-                raise TransportError(
-                    "prompt_acceptance_timeout",
-                    summary=attempt_runtime.prompt_acceptance_summary(
-                        acceptance_started,
-                        sequence,
-                        state,
-                    ),
-                ) from exc
-            if sequence == baseline_sequence and state is AgentState.IDLE:
-                stalled = self._resubmit_enter_until_turn(name, baseline_sequence, deadline)
-                state = _agent_state(stalled)
-                sequence = _state_change_sequence(stalled)
-            if sequence <= baseline_sequence:
-                raise TransportError("agent_turn_not_observed") from exc
+            stalled, state, sequence = attempt_runtime.reconcile_prompt_error(
+                self._raw_runner,
+                self.workspace,
+                name,
+                exc,
+                baseline_sequence=baseline_sequence,
+                acceptance_started=acceptance_started,
+                resubmit_enter=lambda: self._resubmit_enter_until_turn(
+                    name, baseline_sequence, deadline
+                ),
+            )
             report_acceptance(stalled)
             if state in {
                 AgentState.IDLE,
@@ -1058,7 +1039,9 @@ class HerdrTransport:
         else:
             state = _agent_state(prompted)
             sequence = _state_change_sequence(prompted)
-            if sequence <= baseline_sequence:
+            if sequence < baseline_sequence:
+                raise TransportError("unsafe_turn_adoption")
+            if sequence == baseline_sequence:
                 raise TransportError("agent_turn_not_observed")
             report_acceptance(prompted)
             if state in {
@@ -1085,6 +1068,8 @@ class HerdrTransport:
             )
             state = _agent_state(current)
             sequence = _state_change_sequence(current)
+            if sequence < baseline_sequence:
+                raise TransportError("unsafe_turn_adoption")
             if sequence > baseline_sequence and state in {
                 AgentState.IDLE,
                 AgentState.DONE,
@@ -1108,18 +1093,24 @@ class HerdrTransport:
                     CONTROL_TIMEOUT_SECONDS,
                 ),
             )
-            self._sleep_until(0.5, deadline)
-            current = _agent_payload(
-                run_json(
-                    self.runner,
-                    Command(
-                        ["herdr", "agent", "get", name],
-                        self.workspace,
-                        CONTROL_TIMEOUT_SECONDS,
-                    ),
+            try:
+                self._sleep_until(0.5, deadline)
+                current = _agent_payload(
+                    run_json(
+                        self._raw_runner,
+                        Command(
+                            ["herdr", "agent", "get", name],
+                            self.workspace,
+                            CONTROL_TIMEOUT_SECONDS,
+                        ),
+                    )
                 )
-            )
-            if _state_change_sequence(current) > baseline_sequence:
+            except TransportError as exc:
+                raise TransportError("unsafe_turn_adoption") from exc
+            sequence = _state_change_sequence(current)
+            if sequence < baseline_sequence:
+                raise TransportError("unsafe_turn_adoption")
+            if sequence > baseline_sequence:
                 return current
         raise TransportError("agent_turn_not_observed")
 
@@ -1134,6 +1125,8 @@ class HerdrTransport:
             return current
 
         confirmations = 0
+        last_settled = True
+        last_sequence = _state_change_sequence(current)
         while confirmations < self.settled_confirmation_polls:
             if time.monotonic() >= deadline:
                 raise TransportError("herdr_timeout")
@@ -1151,9 +1144,17 @@ class HerdrTransport:
             state = _agent_state(current)
             if state is AgentState.BLOCKED:
                 return current
+            current_sequence = _state_change_sequence(current)
             if state in SETTLED_STATES:
-                confirmations += 1
+                if last_settled and current_sequence == last_sequence:
+                    confirmations += 1
+                else:
+                    confirmations = 0 if last_settled else 1
+                    last_settled = True
+                    last_sequence = current_sequence
             else:
+                last_settled = False
+                last_sequence = current_sequence
                 confirmations = 0
         return current
 

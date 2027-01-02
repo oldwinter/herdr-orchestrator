@@ -191,7 +191,7 @@ def _load_json(path: Path, *, artifact: str, maximum_bytes: int) -> Any:
 
 
 def _open_without_following_final_symlink(path: Path, artifact: str) -> BinaryIO:
-    flags = os.O_RDONLY
+    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0)
     nofollow = getattr(os, "O_NOFOLLOW", 0)
     if nofollow:
         flags |= nofollow
