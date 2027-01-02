@@ -7,6 +7,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -328,66 +329,82 @@ class QualityCommandTests(unittest.TestCase):
             ]
             self.assertEqual(len(artifacts), 15)
 
-            for index, (producer_name, artifact) in enumerate(artifacts):
+            cases = [
+                (index, producer_name, artifact, mode, error_code)
+                for index, (producer_name, artifact) in enumerate(artifacts)
                 for mode, error_code in (
                     ("omitted", "quality_producer_incomplete"),
                     ("missing", "quality_artifact_missing"),
                     ("corrupt", "quality_artifact_digest_mismatch"),
-                ):
-                    with self.subTest(producer=producer_name, key=artifact["key"], mode=mode):
-                        case_root = root / "cases" / f"{index}-{mode}"
-                        case_bundle = case_root / "runs" / base_bundle.name
-                        case_bundle.parent.mkdir(parents=True)
-                        shutil.copytree(base_bundle, case_bundle)
-                        case_manifest_path = case_bundle / "manifest.json"
-                        case_manifest = json.loads(case_manifest_path.read_text(encoding="utf-8"))
-                        target = case_bundle / artifact["path"]
-                        if mode == "omitted":
-                            producer = next(
-                                item
-                                for item in case_manifest["producers"]
-                                if item["name"] == producer_name
-                            )
-                            producer["artifacts"] = [
-                                item
-                                for item in producer["artifacts"]
-                                if item["key"] != artifact["key"]
-                            ]
-                            case_manifest_path.write_text(
-                                json.dumps(case_manifest), encoding="utf-8"
-                            )
-                        elif mode == "missing":
-                            target.unlink()
-                        else:
-                            target.write_bytes(target.read_bytes() + b"corrupt")
-                        case_result = dict(base_result)
-                        case_result["bundle"] = str(case_bundle)
-                        case_result["manifest"] = str(case_manifest_path)
-                        case_result_path = case_root / "result.json"
-                        case_result_path.write_text(json.dumps(case_result), encoding="utf-8")
-                        summary_path = case_root / "summary.md"
-                        summarize = subprocess.run(
-                            [
-                                sys.executable,
-                                "scripts/quality_summary.py",
-                                "--root",
-                                str(case_root),
-                                "--result",
-                                str(case_result_path),
-                                "--output",
-                                str(summary_path),
-                            ],
-                            cwd=REPO_ROOT,
-                            capture_output=True,
-                            text=True,
-                            check=False,
-                            env=environment,
-                            timeout=30,
-                        )
-                        summary = summary_path.read_text(encoding="utf-8")
-                        self.assertEqual(summarize.returncode, 1)
-                        self.assertIn("NOT VERIFIED", summary)
-                        self.assertIn(error_code, summary)
+                )
+            ]
+
+            def run_case(
+                item: tuple[int, str, dict[str, object], str, str],
+            ) -> tuple[str, object, str, str, int, str]:
+                index, producer_name, artifact, mode, error_code = item
+                case_root = root / "cases" / f"{index}-{mode}"
+                case_bundle = case_root / "runs" / base_bundle.name
+                case_bundle.parent.mkdir(parents=True)
+                shutil.copytree(base_bundle, case_bundle)
+                case_manifest_path = case_bundle / "manifest.json"
+                case_manifest = json.loads(case_manifest_path.read_text(encoding="utf-8"))
+                target = case_bundle / str(artifact["path"])
+                if mode == "omitted":
+                    producer = next(
+                        entry
+                        for entry in case_manifest["producers"]
+                        if entry["name"] == producer_name
+                    )
+                    producer["artifacts"] = [
+                        entry for entry in producer["artifacts"] if entry["key"] != artifact["key"]
+                    ]
+                    case_manifest_path.write_text(json.dumps(case_manifest), encoding="utf-8")
+                elif mode == "missing":
+                    target.unlink()
+                else:
+                    target.write_bytes(target.read_bytes() + b"corrupt")
+                case_result = dict(base_result)
+                case_result["bundle"] = str(case_bundle)
+                case_result["manifest"] = str(case_manifest_path)
+                case_result_path = case_root / "result.json"
+                case_result_path.write_text(json.dumps(case_result), encoding="utf-8")
+                summary_path = case_root / "summary.md"
+                summarize = subprocess.run(
+                    [
+                        sys.executable,
+                        "scripts/quality_summary.py",
+                        "--root",
+                        str(case_root),
+                        "--result",
+                        str(case_result_path),
+                        "--output",
+                        str(summary_path),
+                    ],
+                    cwd=REPO_ROOT,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                    env=environment,
+                    timeout=30,
+                )
+                return (
+                    producer_name,
+                    artifact["key"],
+                    mode,
+                    error_code,
+                    summarize.returncode,
+                    summary_path.read_text(encoding="utf-8"),
+                )
+
+            with ThreadPoolExecutor(max_workers=min(4, os.cpu_count() or 2)) as executor:
+                outcomes = list(executor.map(run_case, cases))
+
+            for producer_name, key, mode, error_code, returncode, summary in outcomes:
+                with self.subTest(producer=producer_name, key=key, mode=mode):
+                    self.assertEqual(returncode, 1)
+                    self.assertIn("NOT VERIFIED", summary)
+                    self.assertIn(error_code, summary)
 
     def test_inventory_failure_is_recorded_without_stopping_later_producers(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:

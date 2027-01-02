@@ -234,7 +234,7 @@ class HarnessHealthTests(unittest.TestCase):
                 isolate_probes=False,
                 probe_timeout_seconds=5,
             )
-            deadline = time.monotonic() + 5.1
+            deadline = time.monotonic() + 0.6
             began = time.monotonic()
             snapshot = health.snapshot(
                 (Harness.DROID,),
@@ -245,7 +245,7 @@ class HarnessHealthTests(unittest.TestCase):
             elapsed = time.monotonic() - began
 
             self.assertTrue(started.is_set())
-            self.assertLess(elapsed, 6.0)
+            self.assertLess(elapsed, 2.0)
             self.assertEqual(snapshot.eligible_harnesses, ())
             persisted = health.snapshot((Harness.DROID,), refresh=False).record_for(Harness.DROID)
             self.assertEqual(persisted.status, HarnessHealthStatus.DEGRADED)
@@ -275,10 +275,10 @@ class HarnessHealthTests(unittest.TestCase):
                     (Harness.DROID,),
                     refresh=True,
                     timeout_seconds=5,
-                    deadline=time.monotonic() + 5.1,
+                    deadline=time.monotonic() + 1.5,
                 )
 
-            self.assertLess(time.monotonic() - began, 6.0)
+            self.assertLess(time.monotonic() - began, 4.5)
             self.assertEqual(snapshot.eligible_harnesses, ())
             self.assertEqual(
                 health.snapshot((Harness.DROID,), refresh=False).record_for(Harness.DROID).reason,
@@ -724,7 +724,7 @@ class HarnessHealthTests(unittest.TestCase):
 
             def probe(_workflow, harness, _timeout):
                 calls.append(harness)
-                time.sleep(1.2)
+                time.sleep(0.25)
                 return {"status": "ready"}
 
             class Dispatcher:

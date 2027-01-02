@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+import atexit
 import json
 import multiprocessing
 import os
 import re
+import shutil
 import subprocess
 import tempfile
 import threading
@@ -2303,14 +2305,32 @@ def _mutate_final_prerequisite(
         raise AssertionError(f"unknown mutation: {mutation}")
 
 
+_TEMPLATE_REPO_LOCK = threading.Lock()
+_TEMPLATE_REPO_DIR: tempfile.TemporaryDirectory[str] | None = None
+_TEMPLATE_REPO_PATH: Path | None = None
+
+
+def _template_repository() -> Path:
+    global _TEMPLATE_REPO_DIR, _TEMPLATE_REPO_PATH
+    with _TEMPLATE_REPO_LOCK:
+        if _TEMPLATE_REPO_PATH is None or not _TEMPLATE_REPO_PATH.is_dir():
+            holder = tempfile.TemporaryDirectory(prefix="herdr-delivery-template-")
+            atexit.register(holder.cleanup)
+            template = Path(holder.name).resolve() / "repository"
+            template.mkdir()
+            _git(template, "init", "-b", "main")
+            _git(template, "config", "user.name", "Test User")
+            _git(template, "config", "user.email", "test@example.com")
+            (template / "README.md").write_text("test repo\n", encoding="utf-8")
+            _git(template, "add", "README.md")
+            _git(template, "commit", "-m", "chore: initialize")
+            _TEMPLATE_REPO_DIR = holder
+            _TEMPLATE_REPO_PATH = template
+        return _TEMPLATE_REPO_PATH
+
+
 def _initialize_repository(repository: Path) -> None:
-    repository.mkdir()
-    _git(repository, "init", "-b", "main")
-    _git(repository, "config", "user.name", "Test User")
-    _git(repository, "config", "user.email", "test@example.com")
-    (repository / "README.md").write_text("test repo\n", encoding="utf-8")
-    _git(repository, "add", "README.md")
-    _git(repository, "commit", "-m", "chore: initialize")
+    shutil.copytree(_template_repository(), repository)
 
 
 def _crash_delivery(config: WorkflowConfig, goal: Path) -> None:

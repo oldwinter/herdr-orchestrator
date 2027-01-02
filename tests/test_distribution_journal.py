@@ -2,10 +2,12 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import subprocess
 import tempfile
 import time
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from test_distribution import CLI, REPO_ROOT, DistributionCliCase
@@ -63,48 +65,48 @@ class DistributionJournalTests(DistributionCliCase):
             "uninstall": ["uninstall"],
             "upgrade": ["upgrade", "--harness", "droid"],
         }
-        for corruption_name, corrupt in corruptions.items():
-            for command_name, arguments in commands.items():
-                with (
-                    self.subTest(
-                        corruption=corruption_name,
-                        command=command_name,
-                    ),
-                    tempfile.TemporaryDirectory() as temporary,
-                ):
-                    project = Path(temporary)
-                    (project / ".git").mkdir()
-                    environment = os.environ.copy()
-                    environment["HERDR_ORCHESTRATOR_TEST_INTERRUPT_AT_LABEL"] = "journal:published"
-                    interrupted = self._run(
-                        "install",
-                        "--project",
-                        str(project),
-                        "--harness",
-                        "droid",
-                        env=environment,
-                    )
-                    self.assertEqual(
-                        interrupted.returncode,
-                        86,
-                        interrupted.stderr,
-                    )
-                    journal_path = project / ".herdr-orchestrator/install-journal.json"
-                    corrupted = corrupt(journal_path.read_bytes())
-                    journal_path.write_bytes(corrupted)
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            template = root / "template"
+            (template / ".git").mkdir(parents=True)
+            environment = os.environ.copy()
+            environment["HERDR_ORCHESTRATOR_TEST_INTERRUPT_AT_LABEL"] = "journal:published"
+            interrupted = self._run(
+                "install",
+                "--project",
+                str(template),
+                "--harness",
+                "droid",
+                env=environment,
+            )
+            self.assertEqual(interrupted.returncode, 86, interrupted.stderr)
+            original_journal = (template / ".herdr-orchestrator/install-journal.json").read_bytes()
 
-                    result = self._run(
-                        *arguments,
-                        "--project",
-                        str(project),
-                    )
+            cases = [
+                (index, corruption_name, corrupt(original_journal), command_name, arguments)
+                for index, (corruption_name, corrupt) in enumerate(corruptions.items())
+                for command_name, arguments in commands.items()
+            ]
 
+            def run_case(
+                item: tuple[int, str, bytes, str, list[str]],
+            ) -> tuple[str, str, bytes, subprocess.CompletedProcess[str], bytes]:
+                index, corruption_name, corrupted, command_name, arguments = item
+                project = root / f"case-{index}-{command_name}"
+                shutil.copytree(template, project)
+                journal_path = project / ".herdr-orchestrator/install-journal.json"
+                journal_path.write_bytes(corrupted)
+                result = self._run(*arguments, "--project", str(project))
+                return corruption_name, command_name, corrupted, result, journal_path.read_bytes()
+
+            with ThreadPoolExecutor(max_workers=min(4, os.cpu_count() or 2)) as executor:
+                results = list(executor.map(run_case, cases))
+
+            for corruption_name, command_name, corrupted, result, after in results:
+                with self.subTest(corruption=corruption_name, command=command_name):
                     self.assertEqual(result.returncode, 2)
-                    self.assertEqual(
-                        result.stderr.strip(),
-                        "installer_journal_invalid",
-                    )
-                    self.assertEqual(journal_path.read_bytes(), corrupted)
+                    self.assertEqual(result.stderr.strip(), "installer_journal_invalid")
+                    self.assertEqual(after, corrupted)
 
     def test_install_recovers_after_interruption_at_journal_publication(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:

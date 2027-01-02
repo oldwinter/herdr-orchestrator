@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import atexit
 import json
 import re
+import shutil
 import subprocess
 import tempfile
 import threading
@@ -345,6 +347,22 @@ class StandardizedDeliveryTests(unittest.TestCase):
             with self.assertRaisesRegex(GitWorkspaceError, "worktree_commit_diverged"):
                 workspace.validate_commit(ticket)
 
+    def test_validate_ownership_returns_head_and_rejects_detached_head(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary).resolve()
+            repository = root / "repository"
+            repository.mkdir()
+            _init_test_repo(repository)
+            gw = GitWorkspace(repository, root / "runtime", "delivery")
+            base_commit = gw.base_commit()
+            ticket = gw.create_ticket("01", base_commit=base_commit)
+
+            self.assertEqual(gw.validate_ownership(ticket.path, ticket), base_commit)
+
+            _git(ticket.path, "checkout", "--detach", base_commit)
+            with self.assertRaisesRegex(GitWorkspaceError, "delivery_worktree_ownership_invalid"):
+                gw.validate_ownership(ticket.path, ticket)
+
     def test_sanitizes_rationale_before_writing_decision_ledger(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary).resolve()
@@ -491,12 +509,7 @@ class StandardizedDeliveryTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             repository = Path(temporary).resolve() / "repository"
             repository.mkdir()
-            _git(repository, "init", "-b", "main")
-            _git(repository, "config", "user.name", "Test User")
-            _git(repository, "config", "user.email", "test@example.com")
-            (repository / "README.md").write_text("test repo\n", encoding="utf-8")
-            _git(repository, "add", "README.md")
-            _git(repository, "commit", "-m", "chore: initialize")
+            _init_test_repo(repository)
             config = load_workflow(REPO_ROOT / "workflows/multi-harness.toml")
             delivery_config = replace(
                 config.standardized_delivery,
@@ -833,12 +846,7 @@ class StandardizedDeliveryTests(unittest.TestCase):
             root = Path(temporary).resolve()
             repository = root / "repository"
             repository.mkdir()
-            _git(repository, "init", "-b", "main")
-            _git(repository, "config", "user.name", "Test User")
-            _git(repository, "config", "user.email", "test@example.com")
-            (repository / "README.md").write_text("test repo\n", encoding="utf-8")
-            _git(repository, "add", "README.md")
-            _git(repository, "commit", "-m", "chore: initialize")
+            _init_test_repo(repository)
 
             config = load_workflow(REPO_ROOT / "workflows/multi-harness.toml")
             delivery_config = replace(
@@ -924,12 +932,7 @@ class StandardizedDeliveryTests(unittest.TestCase):
             root = Path(temporary).resolve()
             repository = root / "repository"
             repository.mkdir()
-            _git(repository, "init", "-b", "main")
-            _git(repository, "config", "user.name", "Test User")
-            _git(repository, "config", "user.email", "test@example.com")
-            (repository / "README.md").write_text("test repo\n", encoding="utf-8")
-            _git(repository, "add", "README.md")
-            _git(repository, "commit", "-m", "chore: initialize")
+            _init_test_repo(repository)
 
             config = load_workflow(REPO_ROOT / "workflows/multi-harness.toml")
             delivery_config = replace(
@@ -991,12 +994,7 @@ class StandardizedDeliveryTests(unittest.TestCase):
             root = Path(temporary).resolve()
             repository = root / "repository"
             repository.mkdir()
-            _git(repository, "init", "-b", "main")
-            _git(repository, "config", "user.name", "Test User")
-            _git(repository, "config", "user.email", "test@example.com")
-            (repository / "README.md").write_text("test repo\n", encoding="utf-8")
-            _git(repository, "add", "README.md")
-            _git(repository, "commit", "-m", "chore: initialize")
+            _init_test_repo(repository)
 
             config = load_workflow(REPO_ROOT / "workflows/multi-harness.toml")
             delivery_config = replace(
@@ -1067,12 +1065,7 @@ class StandardizedDeliveryTests(unittest.TestCase):
             root = Path(temporary).resolve()
             repository = root / "repository"
             repository.mkdir()
-            _git(repository, "init", "-b", "main")
-            _git(repository, "config", "user.name", "Test User")
-            _git(repository, "config", "user.email", "test@example.com")
-            (repository / "README.md").write_text("test repo\n", encoding="utf-8")
-            _git(repository, "add", "README.md")
-            _git(repository, "commit", "-m", "chore: initialize")
+            _init_test_repo(repository)
             original_base = _git(repository, "rev-parse", "HEAD").stdout.strip()
 
             config = load_workflow(REPO_ROOT / "workflows/multi-harness.toml")
@@ -1142,12 +1135,7 @@ class StandardizedDeliveryTests(unittest.TestCase):
             root = Path(temporary).resolve()
             repository = root / "repository"
             repository.mkdir()
-            _git(repository, "init", "-b", "main")
-            _git(repository, "config", "user.name", "Test User")
-            _git(repository, "config", "user.email", "test@example.com")
-            (repository / "README.md").write_text("test repo\n", encoding="utf-8")
-            _git(repository, "add", "README.md")
-            _git(repository, "commit", "-m", "chore: initialize")
+            _init_test_repo(repository)
 
             config = load_workflow(REPO_ROOT / "workflows/multi-harness.toml")
             delivery_config = replace(
@@ -1323,6 +1311,31 @@ def _receipt_path(prompt: str) -> Path:
     if match is None:
         raise AssertionError("receipt path missing")
     return Path(match.group(1).strip())
+
+
+_DELIVERY_TEMPLATE_LOCK = threading.Lock()
+_DELIVERY_TEMPLATE_DIR: tempfile.TemporaryDirectory[str] | None = None
+_DELIVERY_TEMPLATE_PATH: Path | None = None
+
+
+def _init_test_repo(repository: Path) -> None:
+    global _DELIVERY_TEMPLATE_DIR, _DELIVERY_TEMPLATE_PATH
+    with _DELIVERY_TEMPLATE_LOCK:
+        if _DELIVERY_TEMPLATE_PATH is None or not _DELIVERY_TEMPLATE_PATH.is_dir():
+            holder = tempfile.TemporaryDirectory(prefix="herdr-delivery-base-")
+            atexit.register(holder.cleanup)
+            template = Path(holder.name).resolve() / "repository"
+            template.mkdir()
+            _git(template, "init", "-b", "main")
+            _git(template, "config", "user.name", "Test User")
+            _git(template, "config", "user.email", "test@example.com")
+            (template / "README.md").write_text("test repo\n", encoding="utf-8")
+            _git(template, "add", "README.md")
+            _git(template, "commit", "-m", "chore: initialize")
+            _DELIVERY_TEMPLATE_DIR = holder
+            _DELIVERY_TEMPLATE_PATH = template
+        source = _DELIVERY_TEMPLATE_PATH
+    shutil.copytree(source, repository, dirs_exist_ok=True)
 
 
 def _git(cwd: Path, *args: str) -> subprocess.CompletedProcess[str]:

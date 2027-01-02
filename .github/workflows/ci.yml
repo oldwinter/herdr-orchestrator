@@ -34,19 +34,34 @@ jobs:
           version: "0.12.7"
           enable-cache: true
           cache-dependency-glob: uv.lock
+      - name: Restore static analysis caches
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            .mypy_cache
+            .ruff_cache
+          key: ${{ runner.os }}-tool-caches-${{ hashFiles('uv.lock', 'pyproject.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-tool-caches-
       - name: Install locked toolchain
         run: |
           npm install --global rust-just@1.57.0
           uv sync --locked
       - name: Compile
+        env:
+          UV_NO_SYNC: "1"
         run: PYTHONPATH=src uv run python -m compileall -q src tests scripts
       - name: Installer crash matrix
         id: installer-matrix
         continue-on-error: true
+        env:
+          UV_NO_SYNC: "1"
         run: just test-installer-crash-matrix
       - name: Collect quality bundle
         id: quality
         continue-on-error: true
+        env:
+          UV_NO_SYNC: "1"
         run: |
           python3 scripts/quality_bundle.py run \
             --all \

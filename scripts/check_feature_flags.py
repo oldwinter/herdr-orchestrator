@@ -25,12 +25,14 @@ _HTML_COMMENT = re.compile(r"<!--.*?-->", re.DOTALL)
 _FEATURE_ENVIRONMENT_VARIABLE = re.compile(r"HERDR_FEATURE_[A-Z0-9_]+")
 
 
-def _python_references(
+def _scan_python_sources(
     root: Path,
     *,
     exclude_name: str | None = None,
-) -> tuple[set[str], list[str]]:
+    collect_env_literals: bool = False,
+) -> tuple[set[str], list[tuple[Path, str]], list[str]]:
     references: set[str] = set()
+    env_literals: list[tuple[Path, str]] = []
     failures: list[str] = []
     for path in sorted(root.rglob("*.py")):
         if exclude_name is not None and path.name == exclude_name:
@@ -45,6 +47,7 @@ def _python_references(
             continue
         aliases: set[str] = set()
         module_aliases: set[str] = set()
+        attributes: list[ast.Attribute] = []
         for node in ast.walk(tree):
             if isinstance(node, ast.ImportFrom) and (
                 (node.level == 0 and node.module == "herdr_orchestrator.feature_flags")
@@ -57,9 +60,19 @@ def _python_references(
                 for alias in node.names:
                     if alias.name == "herdr_orchestrator.feature_flags":
                         module_aliases.add(alias.asname or alias.name)
-        for node in ast.walk(tree):
-            if not isinstance(node, ast.Attribute):
-                continue
+            elif isinstance(node, ast.Attribute):
+                attributes.append(node)
+            elif (
+                collect_env_literals
+                and isinstance(node, ast.Constant)
+                and isinstance(node.value, str)
+                and "HERDR_FEATURE_" in node.value
+            ):
+                for variable in _FEATURE_ENVIRONMENT_VARIABLE.findall(node.value):
+                    env_literals.append((path, variable))
+        if not aliases and not module_aliases:
+            continue
+        for node in attributes:
             chain: list[str] = []
             current: ast.expr = node
             while isinstance(current, ast.Attribute):
@@ -78,7 +91,16 @@ def _python_references(
                 )
             ):
                 references.add(chain[-1])
-    return {name for name in references if name.isupper()}, failures
+    return {name for name in references if name.isupper()}, env_literals, failures
+
+
+def _python_references(
+    root: Path,
+    *,
+    exclude_name: str | None = None,
+) -> tuple[set[str], list[str]]:
+    references, _, failures = _scan_python_sources(root, exclude_name=exclude_name)
+    return references, failures
 
 
 def _lifecycle_rows(text: str) -> tuple[tuple[str, tuple[str, ...]], ...]:
@@ -119,28 +141,6 @@ def _environment_assignments(text: str) -> tuple[dict[str, str], set[str]]:
             duplicates.add(name)
         assignments[name] = value
     return assignments, duplicates
-
-
-def _environment_literal_references(root: Path) -> tuple[list[tuple[Path, str]], list[str]]:
-    references: list[tuple[Path, str]] = []
-    failures: list[str] = []
-    for path in sorted(root.rglob("*.py")):
-        if path.name == "feature_flags.py":
-            continue
-        try:
-            tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
-        except (OSError, UnicodeError) as exc:
-            failures.append(f"{path}: unable to read Python source: {type(exc).__name__}")
-            continue
-        except (SyntaxError, ValueError) as exc:
-            failures.append(f"{path}:{getattr(exc, 'lineno', 0) or 0}: Python parse failed")
-            continue
-        for node in ast.walk(tree):
-            if not isinstance(node, ast.Constant) or not isinstance(node.value, str):
-                continue
-            for variable in _FEATURE_ENVIRONMENT_VARIABLE.findall(node.value):
-                references.append((path, variable))
-    return references, failures
 
 
 def _read(path: Path, failures: list[str]) -> str:
@@ -201,15 +201,14 @@ def policy_failures(root: Path | None = None) -> list[str]:
     for variable in sorted(duplicate_variables):
         failures.append(f"{variable}: environment mapping is duplicated")
 
-    production, production_failures = _python_references(
+    production, environment_literals, production_failures = _scan_python_sources(
         source,
         exclude_name="feature_flags.py",
+        collect_env_literals=True,
     )
     tests_found, test_failures = _python_references(tests)
     failures.extend(production_failures)
     failures.extend(test_failures)
-    environment_literals, environment_literal_failures = _environment_literal_references(source)
-    failures.extend(environment_literal_failures)
     for path, variable in environment_literals:
         relative = path.relative_to(policy_root).as_posix()
         failures.append(f"{relative}: {variable} bypasses typed feature flags")

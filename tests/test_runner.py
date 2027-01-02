@@ -7,6 +7,7 @@ import tempfile
 import threading
 import time
 import unittest
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, suppress
 from dataclasses import replace
@@ -44,12 +45,14 @@ class FakeDispatcher:
         routed_harness: Harness | None = None,
         topology_placement: str | None = None,
         delay_seconds: float = 0,
+        on_delay: Callable[[float], None] | None = None,
     ) -> None:
         self.outcomes = outcomes
         self.route_output = route_output
         self.routed_harness = routed_harness
         self.topology_placement = topology_placement
         self.delay_seconds = delay_seconds
+        self.on_delay = on_delay
         self.calls: list[Harness] = []
         self.timeouts: list[float] = []
         self.prompts: dict[Harness, str] = {}
@@ -67,7 +70,10 @@ class FakeDispatcher:
     ) -> DispatchOutcome:
         self.timeouts.append(timeout_seconds)
         if self.delay_seconds:
-            time.sleep(self.delay_seconds)
+            if self.on_delay is not None:
+                self.on_delay(self.delay_seconds)
+            else:
+                time.sleep(self.delay_seconds)
         self.calls.append(harness)
         self.prompts[harness] = prompt
         self.contexts.append(context)
@@ -876,6 +882,11 @@ class CoordinatorTests(unittest.TestCase):
             store = Store(config.state_db)
             store.initialize()
             store.enqueue(_job(config.name, Harness.DROID))
+            clock = [100.0]
+
+            def advance(seconds: float) -> None:
+                clock[0] += seconds
+
             dispatcher = FakeDispatcher(
                 {
                     Harness.DROID: DispatchOutcome(
@@ -886,13 +897,15 @@ class CoordinatorTests(unittest.TestCase):
                     )
                 },
                 delay_seconds=1.01,
+                on_delay=advance,
             )
 
-            result = Coordinator(
-                config,
-                store=store,
-                dispatcher=dispatcher,
-            ).run_until_idle(timeout_seconds=1)
+            with patch("herdr_orchestrator.runner.time.monotonic", side_effect=lambda: clock[0]):
+                result = Coordinator(
+                    config,
+                    store=store,
+                    dispatcher=dispatcher,
+                ).run_until_idle(timeout_seconds=1)
 
         self.assertFalse(result["idle"])
         self.assertEqual(result["reason"], "drain_timeout")
@@ -921,6 +934,11 @@ class CoordinatorTests(unittest.TestCase):
                     placement=None,
                 )
             )
+            clock = [100.0]
+
+            def advance(seconds: float) -> None:
+                clock[0] += seconds
+
             dispatcher = FakeDispatcher(
                 {
                     Harness.DROID: DispatchOutcome("controller", AgentState.DONE, True, "w1:p1"),
@@ -928,6 +946,7 @@ class CoordinatorTests(unittest.TestCase):
                 },
                 topology_placement="pane",
                 delay_seconds=1.01,
+                on_delay=advance,
             )
             coordinator = Coordinator(
                 config,
@@ -936,7 +955,8 @@ class CoordinatorTests(unittest.TestCase):
                 controller_harness=Harness.DROID,
             )
 
-            result = coordinator.run_until_idle(timeout_seconds=1)
+            with patch("herdr_orchestrator.runner.time.monotonic", side_effect=lambda: clock[0]):
+                result = coordinator.run_until_idle(timeout_seconds=1)
 
         self.assertFalse(result["idle"])
         self.assertEqual(result["reason"], "drain_timeout")
@@ -966,9 +986,15 @@ class CoordinatorTests(unittest.TestCase):
                     placement=PlacementTarget.PANE,
                 )
             )
+            clock = [100.0]
+
+            def advance(seconds: float) -> None:
+                clock[0] += seconds
+
             dispatcher = FakeDispatcher(
                 {Harness.DROID: DispatchOutcome("controller", AgentState.DONE, True, "w1:p1")},
                 delay_seconds=1.01,
+                on_delay=advance,
             )
             coordinator = Coordinator(
                 config,
@@ -977,7 +1003,8 @@ class CoordinatorTests(unittest.TestCase):
                 controller_harness=Harness.DROID,
             )
 
-            result = coordinator.run_until_idle(timeout_seconds=1)
+            with patch("herdr_orchestrator.runner.time.monotonic", side_effect=lambda: clock[0]):
+                result = coordinator.run_until_idle(timeout_seconds=1)
 
         self.assertFalse(result["idle"])
         self.assertEqual(result["reason"], "drain_timeout")

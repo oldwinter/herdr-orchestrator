@@ -4,7 +4,6 @@ import math
 import sqlite3
 import threading
 import time
-from collections import Counter
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
@@ -51,7 +50,31 @@ from herdr_orchestrator.store_metadata import (
     set_metadata_float as _set_metadata_float,
 )
 from herdr_orchestrator.store_workspace import (
+    claim_jobs as _claim_jobs,
+)
+from herdr_orchestrator.store_workspace import (
     created_agent_panes as _created_agent_panes,
+)
+from herdr_orchestrator.store_workspace import (
+    ensure_query_indexes as _ensure_query_indexes,
+)
+from herdr_orchestrator.store_workspace import (
+    job_dependencies_map as _job_dependencies_map,
+)
+from herdr_orchestrator.store_workspace import (
+    pending_jobs_for_harnesses as _pending_jobs_for_harnesses,
+)
+from herdr_orchestrator.store_workspace import (
+    pending_placed_jobs as _pending_placed_jobs,
+)
+from herdr_orchestrator.store_workspace import (
+    resolved_workspace_clause as _resolved_workspace_clause,
+)
+from herdr_orchestrator.store_workspace import (
+    schema_is_current as _schema_is_current,
+)
+from herdr_orchestrator.store_workspace import (
+    status_counts as _status_counts,
 )
 from herdr_orchestrator.store_workspace import (
     unplaced_jobs as _unplaced_jobs,
@@ -61,6 +84,9 @@ from herdr_orchestrator.store_workspace import (
 )
 from herdr_orchestrator.store_workspace import (
     workspace_matches as _workspace_matches,
+)
+from herdr_orchestrator.store_workspace import (
+    worktree_job_harnesses as _worktree_job_harnesses,
 )
 from herdr_orchestrator.supervision import add_dependencies, create_schema, dependencies
 
@@ -77,36 +103,6 @@ class HarnessProbeLease:
     revision: int
     owner: str
     lease_until: float
-
-
-@dataclass(slots=True)
-class _SlotOccupancy:
-    active_counts: Counter[str]
-    reserved_counts: Counter[str]
-    owners: dict[str, set[int]]
-
-
-def _nullable_bool(value: object) -> bool | None:
-    if value is None:
-        return None
-    return bool(value)
-
-
-def _candidate_slot_names(
-    row: sqlite3.Row,
-    harness_value: str,
-    placement_value: str,
-    slot_names: Mapping[str, Sequence[str]] | None,
-) -> tuple[str, ...]:
-    slot_key = (
-        f"{harness_value}:{placement_value}:{row['id']}"
-        if placement_value == PlacementTarget.WORKTREE.value
-        else f"{harness_value}:{placement_value}"
-    )
-    names = tuple(
-        (slot_names.get(slot_key) or slot_names.get(harness_value) or ()) if slot_names else ()
-    )
-    return names or (f"ho-{harness_value}",)
 
 
 def _job_contract_matches(row: sqlite3.Row, job: NewJob) -> bool:
@@ -181,6 +177,9 @@ class Store:
     def _initialize(self) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         with self._connect() as connection:
+            if _schema_is_current(connection, SCHEMA_VERSION):
+                return
+            connection.execute("PRAGMA journal_mode = WAL")
             connection.executescript(f"""
                 CREATE TABLE IF NOT EXISTS schema_meta (
                     version INTEGER NOT NULL
@@ -302,6 +301,7 @@ class Store:
                 if version != SCHEMA_VERSION:
                     raise StoreError(f"unsupported_schema_version: {version}")
             create_schema(connection)
+            _ensure_query_indexes(connection)
 
     def _migrate_v1_to_v2(self, connection: sqlite3.Connection) -> None:
         self._add_column_if_missing(connection, "jobs", "placement", "TEXT")
@@ -622,225 +622,24 @@ class Store:
         allowed_values = (
             None if allowed_harnesses is None else {harness.value for harness in allowed_harnesses}
         )
-        claimed: list[ClaimedJob] = []
+        if allowed_values is not None and not allowed_values:
+            return []
         with self._transaction() as connection:
-            slots = self._busy_slots(
+            return _claim_jobs(
                 connection,
                 workflow,
-                now,
-                workspace=workspace,
-                include_legacy=include_legacy,
-            )
-            candidates = self._claim_candidates(
-                connection,
-                workflow,
-                now,
-                workspace=workspace,
-                include_legacy=include_legacy,
-            )
-            for row in candidates:
-                if (
-                    allowed_job_ids is not None
-                    and row["state"] == "pending"
-                    and int(row["id"]) not in allowed_job_ids
-                ):
-                    continue
-                job = self._claim_candidate(
-                    connection,
-                    row,
-                    now=now,
-                    lease_until=lease_until,
-                    allowed_values=allowed_values,
-                    slot_names=slot_names,
-                    slot_limits=slot_limits,
-                    slots=slots,
-                    health_workspace=workspace if require_fresh_health else None,
-                    static_validator=static_validator,
-                )
-                if job is None:
-                    continue
-                claimed.append(job)
-                if len(claimed) >= limit:
-                    break
-        return claimed
-
-    @staticmethod
-    def _busy_slots(
-        connection: sqlite3.Connection,
-        workflow: str,
-        now: float,
-        *,
-        workspace: str | None = None,
-        include_legacy: bool = False,
-    ) -> _SlotOccupancy:
-        query = """
-            SELECT jobs.id, jobs.harness, jobs.agent_name, jobs.lease_until FROM jobs AS jobs
-            WHERE jobs.workflow = ? AND jobs.state IN (?, ?)
-        """
-        parameters: tuple[object, ...] = (workflow, JobState.RUNNING.value, JobState.BLOCKED.value)
-        scope, scope_parameters = _workspace_clause(
-            workspace,
-            include_legacy=include_legacy,
-        )
-        query += scope
-        parameters += scope_parameters
-        rows = connection.execute(query, parameters).fetchall()
-        slots = _SlotOccupancy(Counter(), Counter(), {})
-        for row in rows:
-            harness_value = str(row["harness"])
-            slots.reserved_counts[harness_value] += 1
-            if row["lease_until"] is not None and row["lease_until"] > now:
-                slots.active_counts[harness_value] += 1
-            agent_name = row["agent_name"]
-            if isinstance(agent_name, str) and agent_name:
-                slots.owners.setdefault(agent_name, set()).add(int(row["id"]))
-        return slots
-
-    @staticmethod
-    def _claim_candidates(
-        connection: sqlite3.Connection,
-        workflow: str,
-        now: float,
-        *,
-        workspace: str | None = None,
-        include_legacy: bool = False,
-    ) -> list[sqlite3.Row]:
-        query = """
-            SELECT jobs.* FROM jobs AS jobs
-            WHERE jobs.workflow = ?
-              AND jobs.placement IS NOT NULL
-              AND (
-                (jobs.state = ? AND jobs.available_at <= ? AND jobs.attempts < jobs.max_attempts)
-                OR (jobs.state = ? AND jobs.lease_until <= ?)
-              )
-              AND (jobs.state = 'running' OR (
-                NOT EXISTS (
-                    SELECT 1 FROM job_dependencies d JOIN jobs p ON p.id = d.prerequisite_id
-                    WHERE d.job_id = jobs.id
-                      AND (p.state != 'succeeded' OR p.task_verified IS NOT 1)
-                ) AND NOT EXISTS (
-                    SELECT 1 FROM supervision_gates g
-                    WHERE g.job_id = jobs.id AND g.status != 'resolved'
-                )
-              ))
-        """
-        parameters: tuple[object, ...] = (
-            workflow,
-            JobState.PENDING.value,
-            now,
-            JobState.RUNNING.value,
-            now,
-        )
-        scope, scope_parameters = _workspace_clause(
-            workspace,
-            include_legacy=include_legacy,
-        )
-        query += scope
-        parameters += scope_parameters
-        query += " ORDER BY CASE WHEN state = 'running' THEN 0 ELSE 1 END, created_at, id"
-        return connection.execute(query, parameters).fetchall()
-
-    @staticmethod
-    def _claim_candidate(
-        connection: sqlite3.Connection,
-        row: sqlite3.Row,
-        *,
-        now: float,
-        lease_until: float,
-        allowed_values: set[str] | None,
-        slot_names: Mapping[str, Sequence[str]] | None,
-        slot_limits: Mapping[str, int] | None,
-        slots: _SlotOccupancy,
-        health_workspace: str | None,
-        static_validator: Callable[[str], bool] | None,
-    ) -> ClaimedJob | None:
-        harness_value = str(row["harness"])
-        placement_value = str(row["placement"])
-        if allowed_values is not None and harness_value not in allowed_values:
-            return None
-        if static_validator is not None:
-            try:
-                if not static_validator(harness_value):
-                    return None
-            except Exception:
-                return None
-        if health_workspace is not None and not Store._fresh_health(
-            connection,
-            workflow=str(row["workflow"]),
-            workspace=health_workspace,
-            harness=harness_value,
-            now=now,
-        ):
-            return None
-        names = _candidate_slot_names(row, harness_value, placement_value, slot_names)
-        limit = (
-            slot_limits.get(harness_value, len(names)) if slot_limits is not None else len(names)
-        )
-        if slots.active_counts[harness_value] >= limit:
-            return None
-        if row["state"] == JobState.RUNNING.value:
-            persisted_name = row["agent_name"]
-            if not isinstance(persisted_name, str) or not persisted_name:
-                raise StoreError("attempt_agent_missing")
-            if slots.owners.get(persisted_name) != {int(row["id"])}:
-                return None
-            recovered = AttemptLedger.reclaim(
-                connection,
-                row,
                 now=now,
                 lease_until=lease_until,
+                limit=limit,
+                allowed_values=allowed_values,
+                slot_names=slot_names,
+                slot_limits=slot_limits,
+                workspace=workspace,
+                include_legacy=include_legacy,
+                health_workspace=workspace if require_fresh_health else None,
+                static_validator=static_validator,
+                allowed_job_ids=allowed_job_ids,
             )
-            slots.active_counts[harness_value] += 1
-            return recovered
-        if slots.reserved_counts[harness_value] >= limit:
-            return None
-        agent_name = next(
-            (name for name in names if name not in slots.owners),
-            None,
-        )
-        if agent_name is None:
-            return None
-        claimed = AttemptLedger.create_claim(
-            connection,
-            row,
-            agent_name=agent_name,
-            now=now,
-            lease_until=lease_until,
-        )
-        slots.active_counts[harness_value] += 1
-        slots.reserved_counts[harness_value] += 1
-        slots.owners.setdefault(agent_name, set()).add(claimed.job_id)
-        return claimed
-
-    @staticmethod
-    def _fresh_health(
-        connection: sqlite3.Connection,
-        *,
-        workflow: str,
-        workspace: str,
-        harness: str,
-        now: float,
-    ) -> bool:
-        row = connection.execute(
-            """
-            SELECT status, expires_at, cooldown_until
-            FROM harness_health
-            WHERE workflow = ? AND workspace = ? AND harness = ?
-            """,
-            (workflow, workspace, harness),
-        ).fetchone()
-        if row is None or row["status"] != "ready":
-            return False
-        expires_at = row["expires_at"]
-        cooldown_until = row["cooldown_until"]
-        return (
-            isinstance(expires_at, (int, float))
-            and expires_at > now
-            and (
-                cooldown_until is None
-                or (isinstance(cooldown_until, (int, float)) and cooldown_until <= now)
-            )
-        )
 
     def record_attempt_progress(
         self,
@@ -888,24 +687,13 @@ class Store:
         workspace: str | Path | None = None,
         include_legacy: bool = False,
     ) -> dict[str, int]:
-        counts = {state.value: 0 for state in JobState}
-        allowed_values = (
-            None if allowed_harnesses is None else {harness.value for harness in allowed_harnesses}
-        )
-        query = "SELECT state, harness, workspace FROM jobs AS jobs WHERE jobs.workflow = ?"
-        parameters: tuple[object, ...] = (workflow,)
-        scope, scope_parameters = _workspace_clause(
-            workspace,
+        return _status_counts(
+            self,
+            workflow,
+            allowed_harnesses=allowed_harnesses,
+            workspace=workspace,
             include_legacy=include_legacy,
         )
-        query += scope
-        parameters += scope_parameters
-        with self._connect() as connection:
-            rows = connection.execute(query, parameters).fetchall()
-        for row in rows:
-            if allowed_values is None or str(row["harness"]) in allowed_values:
-                counts[str(row["state"])] += 1
-        return counts
 
     def harness_health_rows(
         self,
@@ -1384,24 +1172,100 @@ class Store:
                 WHERE jobs.workflow = ?
         """
         parameters: tuple[object, ...] = (workflow,)
-        scope, scope_parameters = _workspace_clause(
-            workspace,
+        with self._connect() as connection:
+            scope, scope_parameters = _resolved_workspace_clause(
+                connection,
+                workflow,
+                workspace,
+                include_legacy=include_legacy,
+            )
+            query += scope + " ORDER BY jobs.id"
+            parameters += scope_parameters
+            dependency_map = _job_dependencies_map(
+                connection,
+                workflow,
+                workspace=workspace,
+                include_legacy=include_legacy,
+            )
+            cursor = connection.cursor()
+            cursor.row_factory = None
+            rows = cursor.execute(query, parameters).fetchall()
+        return [
+            {
+                "id": row[0],
+                "workspace": row[1],
+                "title": row[2],
+                "harness": row[3],
+                "placement": row[4],
+                "dedupe_key": row[5],
+                "state": row[6],
+                "attempts": row[7],
+                "max_attempts": row[8],
+                "agent_name": row[9],
+                "error_code": row[10],
+                "execution_path": row[11],
+                "herdr_workspace_id": row[12],
+                "receipt_kind": row[13],
+                "receipt_value": row[14],
+                "agent_settled": None if row[15] is None else bool(row[15]),
+                "task_verified": None if row[16] is None else bool(row[16]),
+                "error_summary": row[17],
+                "correlation_id": row[18],
+                "completion_policy": row[19],
+                "verification_class": row[20],
+                "completion_status": row[21],
+                "completion_evidence_summary": row[22],
+                "completion_error_code": row[23],
+                "current_attempt_id": row[24],
+                "attempt_phase": row[25],
+                "depends_on": list(dependency_map.get(int(row[0]), ())),
+            }
+            for row in rows
+        ]
+
+    def worktree_job_harnesses(
+        self,
+        workflow: str,
+        *,
+        workspace: str | Path | None = None,
+        include_legacy: bool = False,
+    ) -> list[tuple[int, Harness]]:
+        return _worktree_job_harnesses(
+            self,
+            workflow,
+            workspace=workspace,
             include_legacy=include_legacy,
         )
-        query += scope
-        parameters += scope_parameters
-        query += " ORDER BY jobs.id"
-        with self._connect() as connection:
-            rows = connection.execute(query, parameters).fetchall()
-            dependency_map = {
-                int(row["id"]): dependencies(connection, int(row["id"])) for row in rows
-            }
-        jobs = [dict(row) for row in rows]
-        for job in jobs:
-            job["depends_on"] = list(dependency_map[int(str(job["id"]))])
-            job["agent_settled"] = _nullable_bool(job["agent_settled"])
-            job["task_verified"] = _nullable_bool(job["task_verified"])
-        return jobs
+
+    def pending_jobs_for_harnesses(
+        self,
+        workflow: str,
+        harnesses: Iterable[Harness],
+        *,
+        workspace: str | Path | None = None,
+        include_legacy: bool = False,
+    ) -> list[tuple[int, Harness]]:
+        return _pending_jobs_for_harnesses(
+            self,
+            workflow,
+            harnesses,
+            workspace=workspace,
+            include_legacy=include_legacy,
+        )
+
+    def pending_placed_jobs(
+        self,
+        workflow: str,
+        *,
+        workspace: str | Path | None = None,
+        include_legacy: bool = False,
+    ) -> list[dict[str, object]]:
+        return _pending_placed_jobs(
+            self,
+            workflow,
+            workspace=workspace,
+            include_legacy=include_legacy,
+        )
 
     def created_agent_panes(
         self,
@@ -1438,23 +1302,32 @@ class Store:
         job_id: int,
         placement: PlacementTarget,
     ) -> None:
+        self.set_placements(((job_id, placement),))
+
+    def set_placements(
+        self,
+        assignments: Sequence[tuple[int, PlacementTarget]],
+    ) -> None:
+        if not assignments:
+            return
         now = time.time()
         with self._transaction() as connection:
-            cursor = connection.execute(
-                """
-                UPDATE jobs
-                SET placement = ?, updated_at = ?
-                WHERE id = ? AND state = ? AND attempts = 0 AND placement IS NULL
-                """,
-                (
-                    placement.value,
-                    now,
-                    job_id,
-                    JobState.PENDING.value,
-                ),
-            )
-            if cursor.rowcount != 1:
-                raise StoreError("job_placement_not_assignable")
+            for job_id, placement in assignments:
+                cursor = connection.execute(
+                    """
+                    UPDATE jobs
+                    SET placement = ?, updated_at = ?
+                    WHERE id = ? AND state = ? AND attempts = 0 AND placement IS NULL
+                    """,
+                    (
+                        placement.value,
+                        now,
+                        job_id,
+                        JobState.PENDING.value,
+                    ),
+                )
+                if cursor.rowcount != 1:
+                    raise StoreError("job_placement_not_assignable")
 
     def metadata_float(self, key: str) -> float | None:
         return _metadata_float(self, key)
@@ -1483,7 +1356,6 @@ class Store:
         with closing(sqlite3.connect(self.path, timeout=10)) as connection:
             connection.row_factory = sqlite3.Row
             connection.execute("PRAGMA foreign_keys = ON")
-            connection.execute("PRAGMA journal_mode = WAL")
             try:
                 yield connection
                 connection.commit()

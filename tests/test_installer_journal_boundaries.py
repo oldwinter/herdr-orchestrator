@@ -16,8 +16,18 @@ INSTALLER_FAULT_LOADER = REPO_ROOT / "tests/installer_fault_loader.mjs"
 class InstallerJournalBoundaryTests(unittest.TestCase):
     def test_runtime_pack_excludes_the_manager_lockfile(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
+            npm_cache = Path(temporary) / "npm-cache"
             packed = subprocess.run(
-                ["npm", "pack", "--json", "--dry-run", "--pack-destination", temporary],
+                [
+                    "npm",
+                    "pack",
+                    "--json",
+                    "--dry-run",
+                    "--cache",
+                    str(npm_cache),
+                    "--pack-destination",
+                    temporary,
+                ],
                 cwd=REPO_ROOT,
                 capture_output=True,
                 text=True,

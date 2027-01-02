@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import threading
 import tomllib
 from collections.abc import Iterable, Mapping
 from pathlib import Path
@@ -9,6 +10,9 @@ from typing import Any
 from herdr_orchestrator.model import Harness, HarnessProfile, WorkerConfig
 
 PROFILE_CONTEXT_MAX_CHARS = 50_000
+_PROFILE_CONTEXT_CACHE_LIMIT = 64
+_PROFILE_CONTEXT_CACHE: dict[tuple[Path, int, int], str] = {}
+_PROFILE_CONTEXT_LOCK = threading.Lock()
 PROFILE_KEYS = {
     "schema_version",
     "harness",
@@ -99,6 +103,17 @@ def render_compact_catalog(profiles: Iterable[HarnessProfile]) -> str:
 
 
 def load_profile_context(profile: HarnessProfile) -> str:
+    cache_key: tuple[Path, int, int] | None = None
+    try:
+        metadata = profile.context_file.stat()
+    except OSError:
+        metadata = None
+    if metadata is not None:
+        cache_key = (profile.context_file, metadata.st_mtime_ns, metadata.st_size)
+        with _PROFILE_CONTEXT_LOCK:
+            cached = _PROFILE_CONTEXT_CACHE.get(cache_key)
+        if cached is not None:
+            return cached
     try:
         context = profile.context_file.read_text(encoding="utf-8").strip()
     except UnicodeDecodeError as exc:
@@ -107,6 +122,11 @@ def load_profile_context(profile: HarnessProfile) -> str:
         raise CatalogError(f"profile_context_empty: {profile.harness.value}")
     if len(context) > PROFILE_CONTEXT_MAX_CHARS:
         raise CatalogError(f"profile_context_too_large: {profile.harness.value}")
+    if cache_key is not None:
+        with _PROFILE_CONTEXT_LOCK:
+            if len(_PROFILE_CONTEXT_CACHE) >= _PROFILE_CONTEXT_CACHE_LIMIT:
+                _PROFILE_CONTEXT_CACHE.clear()
+            _PROFILE_CONTEXT_CACHE[cache_key] = context
     return context
 
 

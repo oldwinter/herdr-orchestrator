@@ -51,6 +51,8 @@ def create_schema(connection: sqlite3.Connection) -> None:
             id TEXT PRIMARY KEY, job_id INTEGER NOT NULL REFERENCES jobs(id),
             question TEXT NOT NULL, options TEXT NOT NULL, status TEXT NOT NULL,
             resolution TEXT, created_at REAL NOT NULL, resolved_at REAL)""",
+        """CREATE INDEX IF NOT EXISTS supervision_gates_job_status
+            ON supervision_gates(job_id, status)""",
         """CREATE TABLE IF NOT EXISTS supervision_broadcasts (
             workflow TEXT NOT NULL, workspace TEXT NOT NULL, sender TEXT NOT NULL,
             target TEXT NOT NULL, dedupe_key TEXT NOT NULL, contract TEXT NOT NULL,
@@ -139,6 +141,13 @@ class Supervision:
 
     def __init__(self, path: Path, workflow: str, workspace: str) -> None:
         self.path, self.workflow, self.workspace = path, workflow, workspace
+
+    @contextmanager
+    def _connect(self) -> Iterator[sqlite3.Connection]:
+        with closing(sqlite3.connect(self.path, timeout=10)) as connection:
+            connection.row_factory = sqlite3.Row
+            connection.execute("PRAGMA foreign_keys = ON")
+            yield connection
 
     @contextmanager
     def _transaction(self) -> Iterator[sqlite3.Connection]:
@@ -375,7 +384,7 @@ class Supervision:
             values.extend(kinds)
         query += " ORDER BY id LIMIT ?"
         values.append(limit)
-        with self._transaction() as connection:
+        with self._connect() as connection:
             return [dict(row) for row in connection.execute(query, values)]
 
     def acknowledge(self, recipient: str, ids: tuple[int, ...]) -> int:
@@ -449,7 +458,7 @@ class Supervision:
             )
 
     def gates(self, job_id: int | None = None) -> list[dict[str, object]]:
-        with self._transaction() as connection:
+        with self._connect() as connection:
             rows = connection.execute(
                 """SELECT g.* FROM supervision_gates g JOIN jobs j ON j.id = g.job_id
                    WHERE j.workflow = ? AND j.workspace = ? AND (? IS NULL OR j.id = ?)
@@ -459,13 +468,29 @@ class Supervision:
             return [dict(row) for row in rows]
 
     def constraints(self) -> list[dict[str, object]]:
-        with self._transaction() as connection:
+        with self._connect() as connection:
+            waiting: dict[int, list[str]] = {}
+            for row in connection.execute(
+                """SELECT d.job_id, d.prerequisite_id
+                   FROM jobs j
+                   JOIN job_dependencies d ON d.job_id = j.id
+                   JOIN jobs p ON p.id = d.prerequisite_id
+                   WHERE j.workflow = ? AND j.workspace = ? AND j.state = 'pending'
+                     AND (p.state != 'succeeded' OR p.task_verified IS NOT 1)
+                   ORDER BY d.job_id, d.prerequisite_id""",
+                (self.workflow, self.workspace),
+            ):
+                waiting.setdefault(int(row[0]), []).append(f"dependency:{row[1]}")
+            for row in connection.execute(
+                """SELECT g.job_id, g.id
+                   FROM jobs j
+                   JOIN supervision_gates g ON g.job_id = j.id
+                   WHERE j.workflow = ? AND j.workspace = ? AND j.state = 'pending'
+                     AND g.status != 'resolved'
+                   ORDER BY g.job_id, g.id""",
+                (self.workflow, self.workspace),
+            ):
+                waiting.setdefault(int(row[0]), []).append(f"gate:{row[1]}")
             return [
-                {"job_id": int(row[0]), "waiting_for": pending_constraints(connection, row[0])}
-                for row in connection.execute(
-                    "SELECT id FROM jobs WHERE workflow = ? AND workspace = ? "
-                    "AND state = 'pending'",
-                    (self.workflow, self.workspace),
-                )
-                if pending_constraints(connection, row[0])
+                {"job_id": job_id, "waiting_for": waiting[job_id]} for job_id in sorted(waiting)
             ]

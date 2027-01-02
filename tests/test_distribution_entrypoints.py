@@ -21,7 +21,15 @@ class DistributionEntrypointTests(unittest.TestCase):
             project.mkdir()
             (project / ".git").mkdir()
             packed = subprocess.run(
-                ["npm", "pack", "--json", "--pack-destination", str(root)],
+                [
+                    "npm",
+                    "pack",
+                    "--json",
+                    "--cache",
+                    str(root / "cache"),
+                    "--pack-destination",
+                    str(root),
+                ],
                 cwd=REPO_ROOT,
                 capture_output=True,
                 text=True,
